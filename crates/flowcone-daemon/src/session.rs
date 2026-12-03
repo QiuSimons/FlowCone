@@ -1,4 +1,5 @@
-use crate::netlink::{AF_INET, AF_INET6, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR};
+use crate::netlink::{AF_INET, AF_INET6, NLM_F_REQUEST};
+use crate::quiescence::BpfQuiescence;
 use aya::maps::{Array, HashMap, IterableMap, MapData, RingBuf};
 use flowcone_common::{
     BindingValue4, BindingValue6, EndpointKey4, EndpointKey6, FragKey4, FragKey6, FragValue4,
@@ -123,7 +124,6 @@ const GC_EXPIRY_MAX_PER_TICK: usize = 1024;
 const NETLINK_INET_DIAG: u32 = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const NLM_F_DUMP: u16 = 0x0300;
-const NLMSG_HDRLEN: usize = 16;
 
 /// Reusable `NETLINK_INET_DIAG` scanner with per-family fallback to
 /// `/proc/net/udp*`.
@@ -247,74 +247,48 @@ impl LocalUdpScanner {
             }
         }
 
-        let mut done = false;
-        'recv_loop: loop {
+        loop {
             let Some(sock) = self.sock.as_ref() else {
                 return false;
             };
-            let Ok(n) = crate::netlink::recv_netlink_msg(sock, &mut self.buf, RecvFlags::empty())
-            else {
-                // Drop socket after interrupted/timed-out dump so stale frames
-                // cannot leak into the next call.
-                self.sock = None;
-                return false;
-            };
-            if n == 0 {
-                break;
-            }
-            let mut offset = 0;
-            while offset + NLMSG_HDRLEN <= n {
-                let nlmsg_len =
-                    u32::from_ne_bytes(self.buf[offset..offset + 4].try_into().unwrap()) as usize;
-                let nlmsg_type =
-                    u16::from_ne_bytes(self.buf[offset + 4..offset + 6].try_into().unwrap());
-                let nlmsg_seq =
-                    u32::from_ne_bytes(self.buf[offset + 8..offset + 12].try_into().unwrap());
-                if nlmsg_len < NLMSG_HDRLEN || offset + nlmsg_len > n {
-                    break;
-                }
-                if nlmsg_seq == seq {
-                    if nlmsg_type == NLMSG_ERROR {
-                        if nlmsg_len >= NLMSG_HDRLEN + 4 {
-                            let err = i32::from_ne_bytes(
-                                self.buf[offset + NLMSG_HDRLEN..offset + NLMSG_HDRLEN + 4]
-                                    .try_into()
-                                    .unwrap(),
-                            );
-                            if err != 0 {
-                                let err = rustix::io::Errno::from_raw_os_error(-err);
-                                if matches!(
-                                    err,
-                                    rustix::io::Errno::OPNOTSUPP
-                                        | rustix::io::Errno::NOENT
-                                        | rustix::io::Errno::AFNOSUPPORT
-                                        | rustix::io::Errno::PROTONOSUPPORT
-                                ) {
-                                    self.mark_disabled(family);
+            let result = crate::netlink::recv_netlink_msg(sock, &mut self.buf, RecvFlags::empty())
+                .and_then(|n| {
+                    crate::netlink::parse_dump_datagram(&self.buf[..n], seq, |kind, payload| {
+                        if kind == SOCK_DIAG_BY_FAMILY {
+                            if payload.len() < 72 || payload[0] != family {
+                                return Err(Errno::INVAL);
+                            }
+                            if payload[1] == 1 || payload[1] == 7 {
+                                let sport = u16::from_be_bytes([payload[4], payload[5]]);
+                                if sport != 0 {
+                                    out.push(sport);
                                 }
-                                return false;
-                            }
-                        } else {
-                            return false;
-                        }
-                    } else if nlmsg_type == NLMSG_DONE {
-                        done = true;
-                        break 'recv_loop;
-                    } else if nlmsg_type == SOCK_DIAG_BY_FAMILY {
-                        let payload = &self.buf[offset + NLMSG_HDRLEN..offset + nlmsg_len];
-                        if payload.len() >= 72 && (payload[1] == 1 || payload[1] == 7) {
-                            let sport = u16::from_be_bytes([payload[4], payload[5]]);
-                            if sport != 0 {
-                                out.push(sport);
                             }
                         }
+                        Ok(())
+                    })
+                });
+            match result {
+                Ok(true) => return true,
+                Ok(false) => continue,
+                Err(err) => {
+                    // Retire failed dump sockets: unread frames must not leak
+                    // into a later scan. The caller already retries via procfs.
+                    self.sock = None;
+                    out.clear();
+                    if matches!(
+                        err,
+                        Errno::OPNOTSUPP
+                            | Errno::NOENT
+                            | Errno::AFNOSUPPORT
+                            | Errno::PROTONOSUPPORT
+                    ) {
+                        self.mark_disabled(family);
                     }
+                    return false;
                 }
-                offset += (nlmsg_len + 3) & !3;
             }
         }
-
-        done
     }
 
     #[cfg(test)]
@@ -438,6 +412,9 @@ impl FamilyBitmap {
 pub struct SessionManager {
     config_map: Array<MapData, GlobalConfig>,
     active_map: Array<MapData, u32>,
+    quiescence: BpfQuiescence,
+    config_needs_grace: bool,
+    published_config: GlobalConfig,
     ob_map4: HashMap<MapData, EndpointKey4, BindingValue4>,
     ib_map4: HashMap<MapData, u16, BindingValue4>,
     ob_map6: HashMap<MapData, EndpointKey6, BindingValue6>,
@@ -472,11 +449,11 @@ pub struct SessionManager {
     lost_notifications: bool,
 }
 
-fn clear_map<K: aya::Pod, V: aya::Pod>(map: &mut HashMap<MapData, K, V>) {
-    let keys: Vec<K> = map.keys().filter_map(|r| r.ok()).collect();
-    for key in keys {
-        let _ = map.remove(&key);
-    }
+fn clear_map<K: aya::Pod, V: aya::Pod>(map: &mut HashMap<MapData, K, V>) -> bool {
+    let Ok(keys) = map.keys().collect::<Result<Vec<K>, _>>() else {
+        return false;
+    };
+    keys.into_iter().all(|key| map.remove(&key).is_ok())
 }
 
 trait ConeBinding: aya::Pod + Copy {
@@ -729,7 +706,12 @@ fn schedule_family<K: Ord>(
 }
 
 impl SessionManager {
-    pub fn new(maps: SessionMaps, enable_v4: bool, enable_v6: bool) -> Result<Self, String> {
+    pub fn new(
+        maps: SessionMaps,
+        enable_v4: bool,
+        enable_v6: bool,
+        quiescence: BpfQuiescence,
+    ) -> Result<Self, String> {
         let SessionMaps {
             config_map,
             active_map,
@@ -752,9 +734,19 @@ impl SessionManager {
             bitmap_odd6,
             port_flags,
         } = maps;
+        let active = active_map
+            .get(&0, 0)
+            .map_err(|e| format!("read active config: {e}"))?
+            & 1;
+        let published_config = config_map
+            .get(&active, 0)
+            .map_err(|e| format!("read config: {e}"))?;
         Ok(Self {
             config_map,
             active_map,
+            quiescence,
+            config_needs_grace: true,
+            published_config,
             ob_map4,
             ib_map4,
             ob_map6,
@@ -1135,38 +1127,94 @@ impl SessionManager {
         }
     }
 
-    /// Atomically updates active GlobalConfig via double-buffering.
+    fn wait_for_config_readers(&mut self) -> bool {
+        if !self.config_needs_grace {
+            return true;
+        }
+        if let Err(e) = self.quiescence.wait() {
+            eprintln!("flowcone: could not wait for data-plane readers: {e}");
+            return false;
+        }
+        self.config_needs_grace = false;
+        true
+    }
+
+    /// Publish a whole configuration, keeping the previous slot immutable until
+    /// every non-sleepable BPF execution that could reference it has exited.
     pub fn set_config(&mut self, cfg: GlobalConfig) -> bool {
-        let active = self.active_map.get(&0, 0).unwrap_or(0) & 1;
-        let next = 1 - active;
+        if !self.wait_for_config_readers() {
+            return false;
+        }
+        let Ok(active) = self.active_map.get(&0, 0) else {
+            return false;
+        };
+        let next = 1 - (active & 1);
         if self.config_map.set(next, &cfg, 0).is_err() {
             return false;
         }
-        self.active_map.set(0, &next, 0).is_ok()
+        std::sync::atomic::fence(Ordering::Release);
+        if self.active_map.set(0, &next, 0).is_err() {
+            return false;
+        }
+        self.published_config = cfg;
+        self.config_needs_grace = true;
+        true
     }
 
-    pub fn clear_v4_mappings(&mut self, clear_frag: bool) {
-        clear_map(&mut self.ob_map4);
-        clear_map(&mut self.ib_map4);
-        if clear_frag {
-            clear_map(&mut self.frag_in4);
-            clear_map(&mut self.frag_out4);
+    /// Stop writers of the affected families and drain their old executions
+    /// before deleting mappings, discarding events, or resetting pool bits.
+    /// A failed wait or clear leaves those families disabled for a later retry.
+    pub fn apply_config(
+        &mut self,
+        cfg: GlobalConfig,
+        flush_v4: bool,
+        flush_v6: bool,
+        clear_frag: bool,
+    ) -> bool {
+        if flush_v4 || flush_v6 {
+            let mut disabled = self.published_config;
+            if flush_v4 {
+                disabled.enabled_v4 = 0;
+            }
+            if flush_v6 {
+                disabled.enabled_v6 = 0;
+            }
+            if !self.set_config(disabled) || !self.wait_for_config_readers() {
+                return false;
+            }
+            if (flush_v4 && !self.clear_v4_mappings(clear_frag))
+                || (flush_v6 && !self.clear_v6_mappings(clear_frag))
+            {
+                return false;
+            }
+        }
+        self.set_config(cfg)
+    }
+
+    fn clear_v4_mappings(&mut self, clear_frag: bool) -> bool {
+        if !clear_map(&mut self.ob_map4) || !clear_map(&mut self.ib_map4) {
+            return false;
+        }
+        if clear_frag && (!clear_map(&mut self.frag_in4) || !clear_map(&mut self.frag_out4)) {
+            return false;
         }
         self.heap4.clear();
         while self.events4.next().is_some() {}
         self.init_family4_pool();
+        true
     }
 
-    pub fn clear_v6_mappings(&mut self, clear_frag: bool) {
-        clear_map(&mut self.ob_map6);
-        clear_map(&mut self.ib_map6);
-        if clear_frag {
-            clear_map(&mut self.frag_in6);
-            clear_map(&mut self.frag_out6);
+    fn clear_v6_mappings(&mut self, clear_frag: bool) -> bool {
+        if !clear_map(&mut self.ob_map6) || !clear_map(&mut self.ib_map6) {
+            return false;
+        }
+        if clear_frag && (!clear_map(&mut self.frag_in6) || !clear_map(&mut self.frag_out6)) {
+            return false;
         }
         self.heap6.clear();
         while self.events6.next().is_some() {}
         self.init_family6_pool();
+        true
     }
 
     pub fn event_fds(&self) -> (BorrowedFd<'_>, BorrowedFd<'_>) {

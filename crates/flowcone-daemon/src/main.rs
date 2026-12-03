@@ -8,6 +8,7 @@ mod config;
 mod data_plane;
 mod firewall;
 mod netlink;
+mod quiescence;
 mod session;
 
 use aya::maps::{Array, HashMap, MapData, RingBuf};
@@ -339,6 +340,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             config.enable_v4,
             config.enable_v6,
+            quiescence::BpfQuiescence::new()?,
         )?
     };
 
@@ -847,26 +849,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let clear_frag = frag_epoch == 0;
                     let had_v4_flush = flush_v4;
                     let had_v6_flush = flush_v6;
-                    let had_flush = had_v4_flush || had_v6_flush;
-                    let set_ok = if had_flush {
-                        let ok = session_mgr.set_config(g_cfg);
-                        if ok {
-                            if flush_v4 {
-                                session_mgr.clear_v4_mappings(clear_frag);
-                            }
-                            if flush_v6 {
-                                session_mgr.clear_v6_mappings(clear_frag);
-                            }
-                            flush_v4 = false;
-                            flush_v6 = false;
-                        } else {
-                            eprintln!("flowcone: could not publish pre-clear config");
-                            retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                        }
-                        ok
-                    } else {
-                        session_mgr.set_config(g_cfg)
-                    };
+                    let guards_ready = !config.manage_nft
+                        || !(had_v4_flush || had_v6_flush)
+                        || firewall_mgr.suspend_liveness(had_v4_flush, had_v6_flush);
+                    let set_ok = guards_ready
+                        && session_mgr.apply_config(g_cfg, had_v4_flush, had_v6_flush, clear_frag);
+                    if set_ok {
+                        flush_v4 = false;
+                        flush_v6 = false;
+                    }
 
                     if !set_ok {
                         eprintln!("flowcone: could not publish data-plane config");
@@ -874,6 +865,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else if config.manage_nft {
                         let sync_ok = rules_staged || firewall_mgr.sync_rules(&fw_cfg);
                         if sync_ok {
+                            firewall_mgr.resume_liveness();
                             applied.v4_enabled = active_v4;
                             applied.effective_v6 = effective_v6;
                             applied.v6_masq = is_v6_masq;
@@ -903,9 +895,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut rollback_cfg = g_cfg;
                             rollback_cfg.enabled_v4 = if keep_v4 { 1 } else { 0 };
                             rollback_cfg.enabled_v6 = keep_v6;
-                            let _ = session_mgr.set_config(rollback_cfg);
-                            applied.v4_enabled = keep_v4;
-                            applied.effective_v6 = keep_v6;
+                            if session_mgr.set_config(rollback_cfg) {
+                                applied.v4_enabled = keep_v4;
+                                applied.effective_v6 = keep_v6;
+                            } else {
+                                eprintln!(
+                                    "flowcone: rollback publication failed; retaining the published config and retrying firewall sync"
+                                );
+                                applied.v4_enabled = active_v4;
+                                applied.effective_v6 = effective_v6;
+                                applied.v6_masq = is_v6_masq;
+                            }
                             retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
                         }
                     } else {

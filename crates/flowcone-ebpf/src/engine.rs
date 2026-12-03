@@ -4,7 +4,9 @@ use aya_ebpf::{
         BPF_F_CURRENT_NETNS, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1,
         bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
     },
-    helpers::{bpf_csum_diff, bpf_ktime_get_coarse_ns, bpf_sk_lookup_udp, bpf_sk_release},
+    helpers::{
+        bpf_csum_diff, bpf_ktime_get_coarse_ns, bpf_loop, bpf_sk_lookup_udp, bpf_sk_release,
+    },
     maps::{Array, HashMap},
     programs::TcContext,
 };
@@ -625,11 +627,33 @@ impl_pick_bitmap_port!(
     LOCAL_PORT_CACHE_V6
 );
 
+// Only constructed after the exact/cache/short-probe paths fail. bpf_loop keeps
+// the complete search out of both the packet hot path and verifier loop unrolling.
+struct PortScan<'a, Ip, Value> {
+    ctx: &'a TcContext,
+    wan_ip: Ip,
+    in_val: &'a Value,
+    min: u16,
+    max: u16,
+    start_slot: u32,
+    span: u32,
+    stride: u32,
+    off: u32,
+    want_even: bool,
+    allocated: u64,
+    free: u64,
+    slot: u32,
+    even: bool,
+}
+
 macro_rules! impl_alloc_port {
     (
         $fn_name:ident,
         $exact_name:ident,
         $claim_name:ident,
+        $slow_name:ident,
+        $scan_name:ident,
+        $bit_name:ident,
         $val_ty:ty,
         $wan_arg_ty:ty,
         $sk_busy_fn:ident,
@@ -695,6 +719,122 @@ macro_rules! impl_alloc_port {
             }
         }
 
+        // The bitmap is a candidate filter; inbound NOEXIST is the ownership
+        // operation. A collision must advance to another candidate, not fail
+        // the allocation while other ports in this word remain available.
+        fn $bit_name(index: u32, raw: *mut core::ffi::c_void) -> i64 {
+            // SAFETY: both contexts remain on live stack frames throughout the
+            // synchronous bpf_loop helpers; index selects one of the 64 bits.
+            let scan = unsafe { &mut *raw.cast::<PortScan<'_, $wan_arg_ty, $val_ty>>() };
+            let mask = 1u64 << (index & 63);
+            if scan.free & mask == 0 {
+                return 0;
+            }
+            let port = ((scan.slot as u16) << 7)
+                + ((index & 63) as u16 * 2)
+                + if scan.even { 0 } else { 1 };
+            if port < scan.min || port > scan.max {
+                return 0;
+            }
+            let map = if scan.even { &$even_map } else { &$odd_map };
+            let res_state = port_reserved_state(&$reserved_map, port);
+            if flowcone_common::reserved_state_is_reserved(res_state)
+                || $sk_busy_fn(scan.ctx, scan.wan_ip, u16::to_be(port))
+            {
+                bitmap_set_bit(map, scan.slot, mask);
+                return 0;
+            }
+            let mut cand = *scan.in_val;
+            cand.set_reserved_epoch(res_state);
+            match $inbound_map.insert(&port, &cand, BPF_NOEXIST) {
+                Ok(()) => {
+                    bitmap_set_bit(map, scan.slot, mask);
+                    scan.allocated = ((res_state as u64) << 16) | (port as u64);
+                    1
+                }
+                // Leave a concurrent owner's bitmap/cache state alone.
+                Err(EEXIST_ERR) => 0,
+                Err(_) => {
+                    scan.allocated = 1u64 << 32;
+                    1 // Scanning cannot repair a map/resource error.
+                }
+            }
+        }
+
+        fn $scan_name(index: u32, raw: *mut core::ffi::c_void) -> i64 {
+            // Derive the word directly from the callback index: mutable loop
+            // cursors cause verifier state growth across callback invocations.
+            let scan = unsafe { &mut *raw.cast::<PortScan<'_, $wan_arg_ty, $val_ty>>() };
+            let off = (scan.off + (index >> 1) * scan.stride) % scan.span;
+            let slot = scan.start_slot + off;
+            let even = if index & 1 == 0 {
+                scan.want_even
+            } else {
+                !scan.want_even
+            };
+            let map = if even { &$even_map } else { &$odd_map };
+            let Some(ptr) = map.get_ptr(slot) else {
+                return 1;
+            };
+            let free = !unsafe { core::ptr::read_volatile(ptr) };
+            if free == 0 {
+                return 0;
+            }
+            scan.free = free;
+            scan.slot = slot;
+            scan.even = even;
+            // Each word has at most 64 candidates. A helper loop keeps candidate
+            // retries bounded without multiplying verifier branch states.
+            unsafe {
+                bpf_loop(64, $bit_name as *mut core::ffi::c_void, raw, 0);
+            }
+            // The nested callback mutably borrows the same context. End the
+            // outer borrow before the helper and reborrow after it returns.
+            let scan = unsafe { &*raw.cast::<PortScan<'_, $wan_arg_ty, $val_ty>>() };
+            if scan.allocated != 0 { 1 } else { 0 }
+        }
+
+        #[inline(always)]
+        fn $slow_name(
+            ctx: &TcContext,
+            wan_ip: $wan_arg_ty,
+            min_max: u32,
+            seed: u32,
+            in_val: &$val_ty,
+        ) -> u32 {
+            let min = (min_max & 0xffff) as u16;
+            let max = (min_max >> 16) as u16;
+            let start_slot = (min >> 7) as u32;
+            let span = (max >> 7) as u32 - start_slot + 1;
+            let mut scan = PortScan {
+                ctx,
+                wan_ip,
+                in_val,
+                min,
+                max,
+                start_slot,
+                span,
+                stride: flowcone_common::port_probe_stride(span, PROBE_SLOTS_PER_PARITY),
+                off: seed >> 1,
+                want_even: (seed & 1) == 0,
+                allocated: 0,
+                free: 0,
+                slot: 0,
+                even: false,
+            };
+            // SAFETY: span <= PORT_BITMAP_SLOTS, callback returns only 0/1,
+            // and neither callback nor context outlives this synchronous helper.
+            unsafe {
+                bpf_loop(
+                    span * 2,
+                    $scan_name as *mut core::ffi::c_void,
+                    (&mut scan as *mut PortScan<'_, $wan_arg_ty, $val_ty>).cast(),
+                    0,
+                );
+            }
+            scan.allocated as u32
+        }
+
         #[inline(never)]
         pub fn $fn_name(
             ctx: &TcContext,
@@ -757,6 +897,12 @@ macro_rules! impl_alloc_port {
                 }
             }
 
+            let seed = (start_off << 1) | ((!pref_even) as u32);
+            let claimed = $slow_name(ctx, wan_ip, min_max, seed, in_val);
+            if claimed != 0 {
+                return claimed;
+            }
+
             if let Some(p) = PORT_FLAGS.get_ptr_mut(0) {
                 unsafe {
                     if atomic_cmpxchg_u32(p, 0, 1) == 0 {
@@ -773,6 +919,9 @@ impl_alloc_port!(
     alloc_port_v4,
     try_alloc_exact_v4,
     claim_picked_port_v4,
+    scan_ports_v4,
+    scan_port_word_v4,
+    scan_port_bit_v4,
     BindingValue4,
     &u32,
     host_udp_port_in_use_v4,
@@ -789,6 +938,9 @@ impl_alloc_port!(
     alloc_port_v6,
     try_alloc_exact_v6,
     claim_picked_port_v6,
+    scan_ports_v6,
+    scan_port_word_v6,
+    scan_port_bit_v6,
     BindingValue6,
     &[u8; 16],
     host_udp_port_in_use_v6,
@@ -1035,7 +1187,7 @@ macro_rules! impl_get_or_create_mapping {
             let min_p = $min_port(cfg);
             let max_p = $max_port(cfg);
             let min_max = ((max_p as u32) << 16) | (min_p as u32);
-            let in_val = <$val_ty as BindingOps>::new(src_ip, src_port, flags, now);
+            let mut in_val = <$val_ty as BindingOps>::new(src_ip, src_port, flags, now);
             let mut alloc_packed = $alloc_fn(ctx, wan_ip, pref, min_max, &in_val);
 
             if !stale_val.is_null() {
@@ -1087,13 +1239,15 @@ macro_rules! impl_get_or_create_mapping {
                 return 0;
             }
             let m_port = u16::to_be(alloc);
-            let new_val = <$val_ty as BindingOps>::new(
+            // Allocation has finished using the inbound value. Reuse its
+            // stack slot for publication to keep the nested BPF scan in budget.
+            in_val = <$val_ty as BindingOps>::new(
                 wan_ip,
                 m_port,
                 flowcone_common::pack_binding_meta(is_short_lived, (alloc_packed >> 16) as u16),
                 now,
             );
-            if $ob_map.insert(&ep_key, &new_val, BPF_NOEXIST).is_ok() {
+            if $ob_map.insert(&ep_key, &in_val, BPF_NOEXIST).is_ok() {
                 $push_event(&ep_key, alloc, flags);
                 m_port
             } else {

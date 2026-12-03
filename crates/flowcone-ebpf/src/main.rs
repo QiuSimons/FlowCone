@@ -72,6 +72,11 @@ fn get_mark(ctx: &TcContext) -> u32 {
 #[inline(always)]
 fn prepare_packet_slot(ctx: &TcContext) -> Option<(u32, &'static GlobalConfig, L2Info)> {
     let (active, cfg) = get_config_slot()?;
+    Some((active, cfg, prepare_l2(ctx, cfg)?))
+}
+
+#[inline(always)]
+fn prepare_l2(ctx: &TcContext, cfg: &GlobalConfig) -> Option<L2Info> {
     if cfg.bypass_mark_mask != 0 && (get_mark(ctx) & cfg.bypass_mark_mask) == cfg.bypass_mark_val {
         return None;
     }
@@ -82,13 +87,17 @@ fn prepare_packet_slot(ctx: &TcContext) -> Option<(u32, &'static GlobalConfig, L
     let min_l2 = if cfg.l2_len == 14 { 32 } else { 2 };
     pull_up_to(ctx, &mut data, &mut data_end, min_l2);
     let l2 = unsafe { parse_l2(data, data_end, cfg.l2_len) }?;
-    Some((active, cfg, l2))
+    Some(l2)
 }
 
 #[inline(always)]
-fn prepare_packet(ctx: &TcContext) -> Option<(&'static GlobalConfig, L2Info)> {
-    let (_, cfg, l2) = prepare_packet_slot(ctx)?;
-    Some((cfg, l2))
+fn prepare_packet(
+    ctx: &TcContext,
+    scratch: &'static PerCpuArray<u32>,
+) -> Option<(&'static GlobalConfig, L2Info)> {
+    let selected = (*scratch.get(0)? >> 16) & 1;
+    let cfg = CONFIG.get(selected)?;
+    Some((cfg, prepare_l2(ctx, cfg)?))
 }
 
 /// Double-buffered config: ACTIVE_CONFIG selects one of two immutable slots.
@@ -102,11 +111,6 @@ pub static ACTIVE_CONFIG: Array<u32> = Array::with_max_entries(1, 0);
 pub fn get_config_slot() -> Option<(u32, &'static GlobalConfig)> {
     let active = *ACTIVE_CONFIG.get(0)? & 1;
     Some((active, CONFIG.get(active)?))
-}
-
-#[inline(always)]
-pub fn get_config() -> Option<&'static GlobalConfig> {
-    Some(get_config_slot()?.1)
 }
 
 /// Tail-call targets for TC dispatchers `[TARGET_FAMILY_V4, TARGET_FAMILY_V6]`.
@@ -679,7 +683,10 @@ fn prepare_scratch_alloc(
     ctx: &TcContext,
     min_ip_hdr: usize,
 ) -> Option<(&'static GlobalConfig, usize, usize, usize, usize, usize)> {
-    let cfg = get_config()?;
+    // Keep the slot selected by dispatch_tcx/run_family across the allocation
+    // tail call; ACTIVE_CONFIG may have been published since packet entry.
+    let selected = (*EGRESS_L2_SCRATCH.get(0)? >> 16) & 1;
+    let cfg = CONFIG.get(selected)?;
     let packed = *EGRESS_SCRATCH.get(0)?;
     let ip_rel = (packed & 0xfff) as usize;
     let udp_rel = ((packed >> 16) & 0xfff) as usize;
@@ -983,7 +990,7 @@ pub fn flowcone_egress_alloc_v6(ctx: TcContext) -> i32 {
 
 #[classifier]
 pub fn flowcone_frag_v6_ingress(ctx: TcContext) -> i32 {
-    let Some((cfg, l2)) = prepare_packet(&ctx) else {
+    let Some((cfg, l2)) = prepare_packet(&ctx, &INGRESS_L2_SCRATCH) else {
         return TC_ACT_UNSPEC;
     };
     if l2.proto != ETH_P_IPV6 || cfg.enabled_v6 == 0 {
@@ -1120,13 +1127,39 @@ fn insert_frag_bypass_v6(cfg: &GlobalConfig, src: &[u8; 16], dst: &[u8; 16], id:
     let _ = FRAG_OUT_V6.insert(&key, &value, BPF_ANY);
 }
 
-#[inline(always)]
-fn insert_frag_out_v6(cfg: &GlobalConfig, src: &[u8; 16], dst: &[u8; 16], id_wan: u64, now: u32) {
-    let id = (id_wan >> 32) as u32;
-    let wan_id = id_wan as u32;
+#[inline(never)]
+fn get_frag_out_v6(cfg: &GlobalConfig, src: &[u8; 16], dst: &[u8; 16], id: u32, now: u32) -> u64 {
+    // Preserve pointer arguments: LLVM otherwise promotes the two addresses
+    // into four scalars, exceeding the BPF five-register calling convention.
+    let src = core::hint::black_box(src);
+    let dst = core::hint::black_box(dst);
     let key = make_frag_key6(cfg.frag_epoch, src, dst, id);
-    let value = init_frag_value6(&cfg.wan_ip6, wan_id, now);
-    let _ = FRAG_OUT_V6.insert(&key, &value, BPF_ANY);
+    let v_ptr = match FRAG_OUT_V6.get_ptr_mut(&key) {
+        Some(ptr) => ptr,
+        None => {
+            let value = init_frag_value6(&cfg.wan_ip6, alloc_wan_frag_id(), now);
+            // Publish before rewriting. On EEXIST, use the concurrent winner;
+            // on cache allocation failure, never send an untracked first fragment.
+            let _ = FRAG_OUT_V6.insert(&key, &value, BPF_NOEXIST);
+            let Some(ptr) = FRAG_OUT_V6.get_ptr_mut(&key) else {
+                return 0;
+            };
+            ptr
+        }
+    };
+    let value = unsafe { *v_ptr };
+    if !ipv6_eq(&value.ip, &cfg.wan_ip6) {
+        return 0;
+    }
+    // As in v4, TTL expires orphan tails, not the ID of duplicate first fragments.
+    // Reuse even an expired entry here: removing/replacing it would split a
+    // datagram whose earlier fragments have already left with the published ID.
+    unsafe {
+        (*v_ptr).last_seen = now;
+    }
+    // A scalar return avoids the hidden sret argument of Option<u32>, which
+    // would exceed BPF's five-argument ABI. The marker permits WAN ID zero.
+    (1u64 << 32) | value.wan_id as u64
 }
 
 #[inline(never)]
@@ -1140,8 +1173,6 @@ fn rewrite_frag_v6_egress_first(
     let ip_rel = core::hint::black_box((offsets & 0xfff) as usize) & 0xfff;
     let udp_rel = core::hint::black_box(((offsets >> 16) & 0xfff) as usize) & 0xfff;
     let frag_rel = core::hint::black_box(((offsets >> 32) & 0xfff) as usize) & 0xfff;
-    let wan_id = alloc_wan_frag_id();
-
     // Load original source IP via constant-size bpf_skb_load_bytes so LLVM
     // keeps a single 16-byte stack slot instead of spilling 16 separate byte
     // loads across header rewrites.
@@ -1149,19 +1180,38 @@ fn rewrite_frag_v6_egress_first(
         return TC_ACT_SHOT;
     };
 
-    let data = ctx.data();
-    let data_end = ctx.data_end();
-    let Some(iph) = (unsafe { parse_header_ref_mut::<Ipv6Hdr>(data + ip_rel, data_end) }) else {
-        return TC_ACT_SHOT;
-    };
-    copy_ipv6(&mut iph.src_addr, &cfg.wan_ip6);
-
-    let Some(fh) = (unsafe { parse_header_ref_mut::<FragExtHdr>(data + frag_rel, data_end) })
+    let Some(fh) =
+        (unsafe { parse_header_ref_mut::<FragExtHdr>(ctx.data() + frag_rel, ctx.data_end()) })
     else {
         return TC_ACT_SHOT;
     };
     let id = u32::from_be_bytes(fh.id);
     let more = (u16::from_be(fh.frag_off) & 1) != 0;
+    let wan_id = if more {
+        let Ok(dst_ip) = ctx.load::<[u8; 16]>(ip_rel + 24) else {
+            return TC_ACT_SHOT;
+        };
+        let published = get_frag_out_v6(cfg, &src_ip, &dst_ip, id, now);
+        if published == 0 {
+            return TC_ACT_SHOT;
+        }
+        published as u32
+    } else {
+        alloc_wan_frag_id()
+    };
+
+    // All fragments of this key now share the published ID. Only now mutate
+    // the packet; helper/parse failures below still drop rather than leak it.
+    let data = ctx.data();
+    let data_end = ctx.data_end();
+    let Some(iph) = (unsafe { parse_header_ref_mut::<Ipv6Hdr>(data + ip_rel, data_end) }) else {
+        return TC_ACT_SHOT;
+    };
+    let Some(fh) = (unsafe { parse_header_ref_mut::<FragExtHdr>(data + frag_rel, data_end) })
+    else {
+        return TC_ACT_SHOT;
+    };
+    copy_ipv6(&mut iph.src_addr, &cfg.wan_ip6);
     fh.id = u32::to_be(wan_id).to_ne_bytes();
 
     let Some(udph) = (unsafe { parse_header_ref_mut::<UdpHdr>(data + udp_rel, data_end) }) else {
@@ -1172,15 +1222,6 @@ fn rewrite_frag_v6_egress_first(
 
     if !fixup_csum_v6(ctx, udp_rel, &src_ip, &cfg.wan_ip6, old_sport, mapped) {
         return TC_ACT_SHOT;
-    }
-    if more {
-        // Defer loading untouched dst_addr until after fixup_csum_v6 to avoid
-        // holding two 16-byte addresses across checksum helpers.
-        let Ok(dst_ip) = ctx.load::<[u8; 16]>(ip_rel + 24) else {
-            return TC_ACT_SHOT;
-        };
-        let id_wan = ((id as u64) << 32) | (wan_id as u64);
-        insert_frag_out_v6(cfg, &src_ip, &dst_ip, id_wan, now);
     }
     TC_ACT_UNSPEC
 }
@@ -1266,6 +1307,9 @@ pub fn flowcone_frag_v6_egress_alloc(ctx: TcContext) -> i32 {
     let Some(udph) = (unsafe { parse_header_ref_mut::<UdpHdr>(data + udp_rel, data_end) }) else {
         return TC_ACT_SHOT;
     };
+    // Keep one packed offset live across allocation instead of three scalars;
+    // the complete search's callback frames must fit BPF's combined stack.
+    let offsets = core::hint::black_box(pack_scratch_offsets(ip_rel, udp_rel, frag_rel));
     let now = now_sec();
     let mapped = get_or_create_mapping_v6(
         &ctx,
@@ -1277,13 +1321,7 @@ pub fn flowcone_frag_v6_egress_alloc(ctx: TcContext) -> i32 {
     if mapped == 0 {
         return TC_ACT_SHOT;
     }
-    rewrite_frag_v6_egress_first(
-        &ctx,
-        cfg,
-        pack_scratch_offsets(ip_rel, udp_rel, frag_rel),
-        mapped,
-        now,
-    )
+    rewrite_frag_v6_egress_first(&ctx, cfg, offsets, mapped, now)
 }
 
 #[inline(never)]
@@ -1338,7 +1376,7 @@ fn frag_v6_egress_cont(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize, frag_
 
 #[classifier]
 pub fn flowcone_frag_v6_egress(ctx: TcContext) -> i32 {
-    let Some((cfg, l2)) = prepare_packet(&ctx) else {
+    let Some((cfg, l2)) = prepare_packet(&ctx, &EGRESS_L2_SCRATCH) else {
         return TC_ACT_UNSPEC;
     };
     if l2.proto != ETH_P_IPV6 || cfg.enabled_v6 == 0 {
@@ -1408,7 +1446,7 @@ pub fn flowcone_frag_v6_egress(ctx: TcContext) -> i32 {
 
 #[classifier]
 pub fn flowcone_frag_v4_ingress(ctx: TcContext) -> i32 {
-    let Some((cfg, l2)) = prepare_packet(&ctx) else {
+    let Some((cfg, l2)) = prepare_packet(&ctx, &INGRESS_L2_SCRATCH) else {
         return TC_ACT_UNSPEC;
     };
     if l2.proto != ETH_P_IP || cfg.enabled_v4 == 0 {
@@ -1634,7 +1672,7 @@ pub fn flowcone_frag_v4_egress_alloc(ctx: TcContext) -> i32 {
 
 #[classifier]
 pub fn flowcone_frag_v4_egress(ctx: TcContext) -> i32 {
-    let Some((cfg, l2)) = prepare_packet(&ctx) else {
+    let Some((cfg, l2)) = prepare_packet(&ctx, &EGRESS_L2_SCRATCH) else {
         return TC_ACT_UNSPEC;
     };
     if l2.proto != ETH_P_IP || cfg.enabled_v4 == 0 {
@@ -1823,7 +1861,7 @@ fn update_icmpv4_payload_csums(ctx: &TcContext, u: &Icmp4CsumUpdate) -> bool {
 /// Inbound ICMP error translation target (RFC 5508).
 #[classifier]
 pub fn flowcone_icmp_target(ctx: TcContext) -> i32 {
-    let Some((cfg, l2)) = prepare_packet(&ctx) else {
+    let Some((cfg, l2)) = prepare_packet(&ctx, &INGRESS_L2_SCRATCH) else {
         return TC_ACT_UNSPEC;
     };
     if l2.proto != ETH_P_IP || cfg.enabled_v4 == 0 {
@@ -1957,7 +1995,7 @@ pub fn flowcone_icmp_target(ctx: TcContext) -> i32 {
 /// Outbound ICMP error translation target (RFC 5508 §4.1).
 #[classifier]
 pub fn flowcone_icmp_egress_target(ctx: TcContext) -> i32 {
-    let Some((cfg, l2)) = prepare_packet(&ctx) else {
+    let Some((cfg, l2)) = prepare_packet(&ctx, &EGRESS_L2_SCRATCH) else {
         return TC_ACT_UNSPEC;
     };
     if l2.proto != ETH_P_IP || cfg.enabled_v4 == 0 {
@@ -2192,7 +2230,7 @@ fn update_icmpv6_csums(ctx: &TcContext, u: &Icmp6CsumUpdate<'_>) -> bool {
 
 #[classifier]
 pub fn flowcone_icmp6_target(ctx: TcContext) -> i32 {
-    let Some((cfg, l2)) = prepare_packet(&ctx) else {
+    let Some((cfg, l2)) = prepare_packet(&ctx, &INGRESS_L2_SCRATCH) else {
         return TC_ACT_UNSPEC;
     };
     if cfg.enabled_v6 == 0 || l2.proto != ETH_P_IPV6 {
@@ -2335,7 +2373,7 @@ pub fn flowcone_icmp6_target(ctx: TcContext) -> i32 {
 /// Outbound ICMPv6 error translation target (RFC 5508 §4.1).
 #[classifier]
 pub fn flowcone_icmp6_egress_target(ctx: TcContext) -> i32 {
-    let Some((cfg, l2)) = prepare_packet(&ctx) else {
+    let Some((cfg, l2)) = prepare_packet(&ctx, &EGRESS_L2_SCRATCH) else {
         return TC_ACT_UNSPEC;
     };
     if cfg.enabled_v6 == 0 || l2.proto != ETH_P_IPV6 {
