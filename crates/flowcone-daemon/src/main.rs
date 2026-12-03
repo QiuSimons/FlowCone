@@ -7,6 +7,7 @@ mod btf;
 mod config;
 mod data_plane;
 mod firewall;
+mod gc;
 mod netlink;
 mod quiescence;
 mod session;
@@ -299,6 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut session_mgr = {
         let bpf = data_plane.bpf_mut();
+        let gc = gc::GcRunner::new(bpf)?;
         SessionManager::new(
             SessionMaps {
                 config_map: take_map!(bpf, "CONFIG", Array<MapData, GlobalConfig>),
@@ -341,6 +343,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.enable_v4,
             config.enable_v6,
             quiescence::BpfQuiescence::new()?,
+            gc,
         )?
     };
 

@@ -5,6 +5,7 @@
 // calls `TcContext::from_ptr`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod collection;
 mod engine;
 mod parsing;
 
@@ -35,6 +36,12 @@ use parsing::{
     copy_ipv6, ensure_linear, ipv6_eq, ipv6_fragment_offset, locate_ipv6_l4, locate_ipv6_nexthdr,
     parse_header_ref_mut, parse_l2, pull_up_to,
 };
+
+/// Invoked only by the daemon with BPF_PROG_TEST_RUN; never attached to traffic.
+#[aya_ebpf::macros::socket_filter]
+pub fn flowcone_gc(ctx: aya_ebpf::programs::SkBuffContext) -> i64 {
+    collection::run(&ctx)
+}
 
 pub const BPF_F_PSEUDO_HDR: u64 = 0x10;
 pub const BPF_F_MARK_MANGLED_0: u64 = 0x20;
@@ -457,14 +464,8 @@ fn ingress_v4(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
         let new_dst_ip = unsafe { (*target).ip };
         let new_dst_port = unsafe { (*target).port };
         let now = now_sec();
-        let refresh_sec =
-            flowcone_common::last_seen_refresh_interval_sec(cfg.timeout_sec, unsafe {
-                (*target).is_short_lived()
-            });
-        unsafe {
-            if now.wrapping_sub((*target).last_seen) >= refresh_sec {
-                (*target).last_seen = now;
-            }
+        if !engine::refresh_inbound_v4(target, now, cfg.timeout_sec) {
+            return TC_ACT_UNSPEC;
         }
 
         let old_dst_ip = iph.dst_addr;
@@ -547,14 +548,8 @@ fn ingress_v6(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
         copy_ipv6(&mut new_dst_ip, unsafe { &(*target).ip });
         let new_dst_port = unsafe { (*target).port };
         let now = now_sec();
-        let refresh_sec =
-            flowcone_common::last_seen_refresh_interval_sec(cfg.timeout_sec, unsafe {
-                (*target).is_short_lived()
-            });
-        unsafe {
-            if now.wrapping_sub((*target).last_seen) >= refresh_sec {
-                (*target).last_seen = now;
-            }
+        if !engine::refresh_inbound_v6(target, now, cfg.timeout_sec) {
+            return TC_ACT_UNSPEC;
         }
 
         let mut old_dst_ip = [0u8; 16];
@@ -1086,13 +1081,8 @@ pub fn flowcone_frag_v6_ingress(ctx: TcContext) -> i32 {
     let mut new_dst_ip = [0u8; 16];
     copy_ipv6(&mut new_dst_ip, unsafe { &(*target).ip });
     let new_dst_port = unsafe { (*target).port };
-    let refresh_sec = flowcone_common::last_seen_refresh_interval_sec(cfg.timeout_sec, unsafe {
-        (*target).is_short_lived()
-    });
-    unsafe {
-        if now.wrapping_sub((*target).last_seen) >= refresh_sec {
-            (*target).last_seen = now;
-        }
+    if !engine::refresh_inbound_v6(target, now, cfg.timeout_sec) {
+        return TC_ACT_UNSPEC;
     }
     let mut old_dst_ip = [0u8; 16];
     copy_ipv6(&mut old_dst_ip, &iph.dst_addr);
@@ -1526,13 +1516,8 @@ pub fn flowcone_frag_v4_ingress(ctx: TcContext) -> i32 {
     };
     let new_dst_ip = unsafe { (*target).ip };
     let new_dst_port = unsafe { (*target).port };
-    let refresh_sec = flowcone_common::last_seen_refresh_interval_sec(cfg.timeout_sec, unsafe {
-        (*target).is_short_lived()
-    });
-    unsafe {
-        if now.wrapping_sub((*target).last_seen) >= refresh_sec {
-            (*target).last_seen = now;
-        }
+    if !engine::refresh_inbound_v4(target, now, cfg.timeout_sec) {
+        return TC_ACT_UNSPEC;
     }
     let old_dst_ip = iph.dst_addr;
     let old_dst_port = udph.dst_port;
@@ -1779,6 +1764,14 @@ pub fn flowcone_frag_v4_egress(ctx: TcContext) -> i32 {
     )
 }
 
+// Keep canonical lease validation separate from ICMPv6 checksum loops so the
+// verifier need not carry every lease branch through each checksum iteration.
+#[inline(never)]
+fn lookup_icmp6_outbound(cfg: &GlobalConfig, key: &EndpointKey6, now: u32) -> Option<u16> {
+    // ICMP feedback preserves the existing timeout class.
+    lookup_outbound_v6(cfg, key.ip, key.port, now, true)
+}
+
 #[inline(always)]
 fn csum_replace_ipv4_words(mut c: u16, old_ip: u32, new_ip: u32) -> u16 {
     let ob = old_ip.to_ne_bytes();
@@ -1796,15 +1789,22 @@ fn csum_replace_ipv4_words(mut c: u16, old_ip: u32, new_ip: u32) -> u16 {
 }
 
 #[inline(always)]
-fn csum_replace_ipv6_words(mut c: u16, old_ip: &[u8; 16], new_ip: &[u8; 16]) -> u16 {
+fn csum_replace_ipv6_words(c: u16, old_ip: &[u8; 16], new_ip: &[u8; 16]) -> u16 {
+    // RFC 1624 additions associate: defer carry folding and zero normalization
+    // until all eight words are added, keeping branches out of the bounded loop.
+    // The largest possible sum is 17 * 65535, safely below u32::MAX.
+    let mut sum = !c as u32;
     let mut i = 0usize;
     while i < 8 {
         let os = u16::from_be_bytes([old_ip[i * 2], old_ip[i * 2 + 1]]);
         let ns = u16::from_be_bytes([new_ip[i * 2], new_ip[i * 2 + 1]]);
-        c = csum_replace(c, os, ns);
+        sum += (!os as u32) + ns as u32;
         i += 1;
     }
-    c
+    sum = (sum & 0xffff) + (sum >> 16);
+    sum = (sum & 0xffff) + (sum >> 16);
+    let result = !(sum as u16);
+    if result == 0 { 0xffff } else { result }
 }
 
 struct Icmp4CsumUpdate {
@@ -1938,13 +1938,8 @@ pub fn flowcone_icmp_target(ctx: TcContext) -> i32 {
     let new_ip = unsafe { (*target).ip };
     let new_port = unsafe { (*target).port };
     let now = now_sec();
-    let refresh_sec = flowcone_common::last_seen_refresh_interval_sec(cfg.timeout_sec, unsafe {
-        (*target).is_short_lived()
-    });
-    unsafe {
-        if now.wrapping_sub((*target).last_seen) >= refresh_sec {
-            (*target).last_seen = now;
-        }
+    if !engine::refresh_inbound_v4(target, now, cfg.timeout_sec) {
+        return TC_ACT_UNSPEC;
     }
 
     let old_emb_src = emb.src_addr;
@@ -2089,13 +2084,9 @@ pub fn flowcone_icmp_egress_target(ctx: TcContext) -> i32 {
         return TC_ACT_UNSPEC;
     }
     let now = now_sec();
-    let refresh_sec = flowcone_common::last_seen_refresh_interval_sec(cfg.timeout_sec, unsafe {
-        (*target).is_short_lived()
-    });
-    unsafe {
-        if now.wrapping_sub((*target).last_seen) >= refresh_sec {
-            (*target).last_seen = now;
-        }
+    // ICMP feedback refreshes the existing lease without promoting its class.
+    if lookup_outbound_v4(cfg, ep_key.ip, ep_key.port, now, true) != Some(mapped_port) {
+        return TC_ACT_UNSPEC;
     }
 
     let old_emb_check = emb.check;
@@ -2319,13 +2310,8 @@ pub fn flowcone_icmp6_target(ctx: TcContext) -> i32 {
     copy_ipv6(&mut new_ip, unsafe { &(*target).ip });
     let new_port = unsafe { (*target).port };
     let now = now_sec();
-    let refresh_sec = flowcone_common::last_seen_refresh_interval_sec(cfg.timeout_sec, unsafe {
-        (*target).is_short_lived()
-    });
-    unsafe {
-        if now.wrapping_sub((*target).last_seen) >= refresh_sec {
-            (*target).last_seen = now;
-        }
+    if !engine::refresh_inbound_v6(target, now, cfg.timeout_sec) {
+        return TC_ACT_UNSPEC;
     }
 
     let mut old_ip = [0u8; 16];
@@ -2476,29 +2462,9 @@ pub fn flowcone_icmp6_egress_target(ctx: TcContext) -> i32 {
         _pad: 0,
     };
     copy_ipv6(&mut ep_key.ip, &old_emb_dst);
-    let Some(target) = OUTBOUND_BINDINGS_V6.get_ptr_mut(&ep_key) else {
+    let Some(mapped_port) = lookup_icmp6_outbound(cfg, &ep_key, now_sec()) else {
         return TC_ACT_UNSPEC;
     };
-    let mut target_ip = [0u8; 16];
-    copy_ipv6(&mut target_ip, unsafe { &(*target).ip });
-    let mapped_port = unsafe { (*target).port };
-    let target_meta = unsafe { (*target).reserved_meta() };
-    let res_state = port_reserved_state(&RESERVED_V6, u16::from_be(mapped_port));
-    if mapped_port == 0
-        || !ipv6_eq(&target_ip, &cfg.wan_ip6)
-        || !flowcone_common::binding_matches_reserved(res_state, target_meta)
-    {
-        return TC_ACT_UNSPEC;
-    }
-    let now = now_sec();
-    let refresh_sec = flowcone_common::last_seen_refresh_interval_sec(cfg.timeout_sec, unsafe {
-        (*target).is_short_lived()
-    });
-    unsafe {
-        if now.wrapping_sub((*target).last_seen) >= refresh_sec {
-            (*target).last_seen = now;
-        }
-    }
 
     let old_udp_csum = udph.check;
     let new_udp_csum = if old_udp_csum == 0 {

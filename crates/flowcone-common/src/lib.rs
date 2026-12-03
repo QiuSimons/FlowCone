@@ -130,7 +130,7 @@ macro_rules! impl_binding_meta {
     };
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingValue4 {
     pub ip: u32,
@@ -138,6 +138,8 @@ pub struct BindingValue4 {
     /// Bit 0: `BINDING_FLAG_SHORT_LIVED`; bits 1..=15: reservation epoch.
     pub meta: u16,
     pub last_seen: u32,
+    /// Atomically paired with last_seen. Only the successful owner may unlink.
+    pub lease_state: u32,
 }
 
 impl_binding_meta!(BindingValue4);
@@ -156,17 +158,80 @@ pub struct EndpointKey6 {
 #[cfg(not(target_arch = "bpf"))]
 unsafe impl aya::Pod for EndpointKey6 {}
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingValue6 {
     pub ip: [u8; 16],
     pub port: u16,
     /// Bit 0: `BINDING_FLAG_SHORT_LIVED`; bits 1..=15: reservation epoch.
     pub meta: u16,
+    pub _pad: u32,
     pub last_seen: u32,
+    pub lease_state: u32,
 }
 
 impl_binding_meta!(BindingValue6);
+
+pub const LEASE_PHASE_MASK: u32 = 3;
+pub const LEASE_ACTIVE: u32 = 0;
+pub const LEASE_PENDING: u32 = 1;
+pub const LEASE_RETIRED: u32 = 2;
+/// Authoritative timeout class, changed atomically with the clock.
+pub const LEASE_LONG_LIVED: u32 = 4;
+
+/// Native layout of the adjacent last_seen / lease_state words on both hosts
+/// and BPF. No timestamp bits are stolen, so monotonic-time wrap is unchanged.
+#[inline(always)]
+pub const fn pack_lease(last_seen: u32, state: u32) -> u64 {
+    let t = last_seen.to_ne_bytes();
+    let s = state.to_ne_bytes();
+    u64::from_ne_bytes([t[0], t[1], t[2], t[3], s[0], s[1], s[2], s[3]])
+}
+
+#[inline(always)]
+pub const fn lease_seen(word: u64) -> u32 {
+    let b = word.to_ne_bytes();
+    u32::from_ne_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline(always)]
+pub const fn lease_state(word: u64) -> u32 {
+    let b = word.to_ne_bytes();
+    u32::from_ne_bytes([b[4], b[5], b[6], b[7]])
+}
+
+#[inline(always)]
+pub const fn lease_phase(word: u64) -> u32 {
+    lease_state(word) & LEASE_PHASE_MASK
+}
+
+#[inline(always)]
+pub const fn lease_with_phase(word: u64, phase: u32) -> u64 {
+    pack_lease(
+        lease_seen(word),
+        (lease_state(word) & !LEASE_PHASE_MASK) | phase,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GcRequest {
+    pub ip: [u8; 16],
+    /// Internal endpoint port, in network byte order.
+    pub port: u16,
+    /// Public port, in host byte order.
+    pub external_port: u16,
+    pub family: u32,
+    pub now: u32,
+    pub timeout: u32,
+}
+
+#[cfg(not(target_arch = "bpf"))]
+unsafe impl aya::Pod for GcRequest {}
+
+pub const GC_KEEP: u32 = 0;
+pub const GC_REMOVED: u32 = 1;
+pub const GC_RETRY: u32 = 2;
 
 #[cfg(not(target_arch = "bpf"))]
 unsafe impl aya::Pod for BindingValue6 {}
@@ -624,6 +689,11 @@ pub unsafe fn ipv6_fragment_offset(
 }
 
 #[cfg(test)]
+mod bitmap_model_tests;
+#[cfg(test)]
+mod lease_model_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core::mem::{align_of, size_of};
@@ -769,14 +839,14 @@ mod tests {
         use core::mem::offset_of;
         assert_eq!(size_of::<EndpointKey4>(), 8);
         assert_eq!(align_of::<EndpointKey4>(), 4);
-        assert_eq!(size_of::<BindingValue4>(), 12);
-        assert_eq!(align_of::<BindingValue4>(), 4);
+        assert_eq!(size_of::<BindingValue4>(), 16);
+        assert_eq!(align_of::<BindingValue4>(), 8);
         assert_eq!(offset_of!(BindingValue4, port), 4);
         assert_eq!(offset_of!(BindingValue4, meta), 6);
         assert_eq!(size_of::<EndpointKey6>(), 20);
         assert_eq!(align_of::<EndpointKey6>(), 2);
-        assert_eq!(size_of::<BindingValue6>(), 24);
-        assert_eq!(align_of::<BindingValue6>(), 4);
+        assert_eq!(size_of::<BindingValue6>(), 32);
+        assert_eq!(align_of::<BindingValue6>(), 8);
         assert_eq!(offset_of!(BindingValue6, port), 16);
         assert_eq!(offset_of!(BindingValue6, meta), 18);
         assert_eq!(size_of::<SessionEvent4>(), 12);
@@ -947,12 +1017,40 @@ mod tests {
     }
 
     #[test]
+    fn lease_layout_and_full_timestamp_range() {
+        use core::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<BindingValue4>(), 16);
+        assert_eq!(size_of::<BindingValue6>(), 32);
+        assert_eq!(align_of::<BindingValue4>(), 8);
+        assert_eq!(align_of::<BindingValue6>(), 8);
+        assert_eq!(offset_of!(BindingValue4, last_seen) % 8, 0);
+        assert_eq!(offset_of!(BindingValue6, last_seen) % 8, 0);
+        assert_eq!(
+            offset_of!(BindingValue4, lease_state),
+            offset_of!(BindingValue4, last_seen) + 4
+        );
+        assert_eq!(
+            offset_of!(BindingValue6, lease_state),
+            offset_of!(BindingValue6, last_seen) + 4
+        );
+        assert_eq!(size_of::<GcRequest>(), 32);
+        for timestamp in [0, 1, u32::MAX - 1, u32::MAX] {
+            let lease = pack_lease(timestamp, 12 | LEASE_ACTIVE);
+            let retired = lease_with_phase(lease, LEASE_RETIRED);
+            assert_eq!(lease_seen(retired), timestamp);
+            assert_eq!(lease_state(retired), 12 | LEASE_RETIRED);
+            assert_eq!(lease_phase(retired), LEASE_RETIRED);
+        }
+    }
+
+    #[test]
     fn test_binding_meta_epoch_and_short_lived_flag() {
         let mut v4 = BindingValue4 {
             ip: 0x0a000001,
             port: 1234,
             meta: pack_binding_meta(true, 4),
             last_seen: 100,
+            lease_state: LEASE_ACTIVE,
         };
         assert!(v4.is_short_lived());
         assert!(binding_matches_reserved(4, v4.reserved_meta()));
@@ -971,7 +1069,9 @@ mod tests {
             ip: [0; 16],
             port: 5678,
             meta: pack_binding_meta(true, 10),
+            _pad: 0,
             last_seen: 200,
+            lease_state: LEASE_ACTIVE,
         };
         assert!(v6.is_short_lived());
         assert!(binding_matches_reserved(10, v6.reserved_meta()));

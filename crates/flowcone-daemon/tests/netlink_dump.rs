@@ -180,6 +180,10 @@ fn dump_parser_accepts_legacy_done_zero_status_extack_and_ack_before_done() {
 }
 
 #[allow(dead_code)]
+#[path = "../src/gc.rs"]
+mod gc;
+
+#[allow(dead_code)]
 mod session {
     include!("../src/session.rs");
     use crate::netlink::NLMSG_DONE;

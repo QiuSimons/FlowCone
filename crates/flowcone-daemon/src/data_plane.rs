@@ -1,5 +1,9 @@
 //! TCX data plane loading, attachment and A/B dispatcher rotation.
 
+#[cfg(test)]
+#[path = "data_plane_gc_tests.rs"]
+mod game_gc_tests;
+
 use aya::maps::{MapData, ProgramArray};
 use aya::programs::links::LinkOrder;
 use aya::programs::tc::{
