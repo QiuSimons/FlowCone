@@ -11,6 +11,8 @@ mod data_plane;
 mod firewall;
 mod gc;
 mod netlink;
+#[cfg(test)]
+mod polling_fallback_tests;
 mod quiescence;
 mod session;
 
@@ -173,6 +175,22 @@ impl AttachmentHealth {
 
     fn needs_retry(self) -> bool {
         self != Self::Ready
+    }
+}
+
+/// Tracks actual probes so unrelated reactor wakes cannot postpone fallback polling.
+struct FallbackProbeTimer {
+    last_probe: Instant,
+}
+
+impl FallbackProbeTimer {
+    fn remaining(&self, now: Instant, has_wan_addr: bool) -> Duration {
+        let interval = Duration::from_secs(if has_wan_addr { 5 } else { 1 });
+        interval.saturating_sub(now.saturating_duration_since(self.last_probe))
+    }
+
+    fn record_probe(&mut self, now: Instant) {
+        self.last_probe = now;
     }
 }
 
@@ -455,6 +473,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rng_state = get_monotonic_coarse_ns() ^ 0x9e3779b97f4a7c15;
     let mut has_net_event = true;
     let mut retry_deadline: Option<Instant> = None;
+    let mut fallback_probe_timer = monitor.is_none().then(|| FallbackProbeTimer {
+        last_probe: Instant::now(),
+    });
 
     while RUNNING.load(Ordering::SeqCst) {
         let now_instant = Instant::now();
@@ -485,11 +506,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .min(time_to_liveness)
             .min(time_to_retry);
 
-        if monitor.is_none() {
+        if let Some(timer) = &fallback_probe_timer {
             let has_wan_addr = (!config.enable_v4 || applied.ip4 != 0)
                 && (!config.enable_v6 || applied.ip6 != [0u8; 16]);
-            let fallback_poll = Duration::from_secs(if has_wan_addr { 5 } else { 1 });
-            next_wake = next_wake.min(fallback_poll);
+            next_wake = next_wake.min(timer.remaining(now_instant, has_wan_addr));
         }
 
         let immediate_probe = has_net_event
@@ -654,17 +674,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             retry_deadline = None;
         }
         let reattach_due = applied.present && last_attach_check.elapsed() >= REATTACH_INTERVAL;
-        let has_wan_addr = (!config.enable_v4 || applied.ip4 != 0)
-            && (!config.enable_v6 || applied.ip6 != [0u8; 16]);
-        let needs_probe = has_net_event
-            || resync
-            || retry_due
-            || (!applied.present && monitor.is_none())
-            || (!has_wan_addr && monitor.is_none());
+        let fallback_probe_due = fallback_probe_timer.as_ref().is_some_and(|timer| {
+            let has_wan_addr = (!config.enable_v4 || applied.ip4 != 0)
+                && (!config.enable_v6 || applied.ip6 != [0u8; 16]);
+            timer.remaining(Instant::now(), has_wan_addr).is_zero()
+        });
+        let needs_probe = has_net_event || resync || retry_due || fallback_probe_due;
 
         let mut rotated_on_probe = false;
         if needs_probe {
             has_net_event = false;
+            if let Some(timer) = &mut fallback_probe_timer {
+                timer.record_probe(Instant::now());
+            }
             let mut config_dirty = resync || retry_due;
             let mut reattach = retry_due && applied.attachments.needs_retry();
             let mut force_new_attach = false;

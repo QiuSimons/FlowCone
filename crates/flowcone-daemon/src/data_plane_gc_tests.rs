@@ -3,14 +3,17 @@
 //! candidate times are synthetic, so expiry boundaries need no sleeps.
 
 use super::DataPlane;
-use aya::maps::{Array, HashMap, MapError};
+use aya::maps::{Array, HashMap, Map, MapData, MapError, PerCpuArray, PerCpuValues};
 use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, Pod};
 use flowcone_common::{
-    BINDING_FLAG_SHORT_LIVED, BindingValue4, BindingValue6, EndpointKey4, EndpointKey6, GC_KEEP,
+    ALLOC_RETRY_BACKOFF_NS, ALLOC_RETRY_EPOCH_V4_INDEX, ALLOC_RETRY_EPOCH_V6_INDEX,
+    AllocationBackoff, BINDING_FLAG_SHORT_LIVED, BindingValue4, BindingValue6, EndpointKey4,
+    EndpointKey6, FRAG_MAP_ENTRIES, FragKey4, FragKey6, FragValue4, FragValue6, GC_KEEP,
     GC_REMOVED, GC_RETRY, GcRequest, GlobalConfig, LEASE_ACTIVE, LEASE_LONG_LIVED, LEASE_PENDING,
     LEASE_PHASE_MASK, LEASE_RETIRED, last_seen_refresh_interval_sec, port_to_bitmap_coords,
 };
+use std::os::fd::AsFd;
 
 const INTERNAL_PORT: u16 = 45_001;
 const PUBLIC_PORT: u16 = 45_000;
@@ -121,6 +124,7 @@ fn insert<K: Pod, V: Pod>(bpf: &mut Ebpf, name: &str, key: K, value: V) {
 struct GameGc {
     plane: DataPlane,
     collector: crate::gc::GcRunner,
+    allocator_epoch: Array<MapData, u64>,
     quiescence: crate::quiescence::BpfQuiescence,
     family: Family,
 }
@@ -129,6 +133,13 @@ impl GameGc {
     fn new(family: Family) -> Self {
         let mut bpf = crate::load_ebpf_object(None, true, true, aya::VerifierLogLevel::DEBUG)
             .expect("load real embedded BPF with the current lease ABI");
+        // GcRunner owns this map; retain a test handle before it takes ownership.
+        let Map::Array(epoch_data) = bpf.map("ALLOC_RETRY_EPOCH").unwrap() else {
+            panic!("allocator retry epoch must be an Array");
+        };
+        let epoch_fd = epoch_data.fd().as_fd().try_clone_to_owned().unwrap();
+        let allocator_epoch =
+            Array::try_from(Map::Array(MapData::from_fd(epoch_fd).unwrap())).unwrap();
         let collector = crate::gc::GcRunner::new(&mut bpf).expect("load flowcone_gc");
         let mut plane =
             DataPlane::load(bpf, "lo").expect("load real TC dispatchers and tail calls");
@@ -153,6 +164,7 @@ impl GameGc {
         Self {
             plane,
             collector,
+            allocator_epoch,
             quiescence: crate::quiescence::BpfQuiescence::new().expect("create GC grace period"),
             family,
         }
@@ -250,7 +262,7 @@ impl GameGc {
         map.get(&slot, 0).unwrap() & mask != 0
     }
 
-    fn run_packet(&self, inbound: bool, remote_port: u16) -> (i32, Vec<u8>) {
+    fn packet_input(&self, inbound: bool, remote_port: u16) -> Vec<u8> {
         let family = self.family;
         let (source, destination, source_port, destination_port) = if inbound {
             (
@@ -267,7 +279,14 @@ impl GameGc {
                 remote_port,
             )
         };
-        let input = udp_packet(family, source, destination, source_port, destination_port);
+        udp_packet(family, source, destination, source_port, destination_port)
+    }
+
+    fn run_packet(&self, inbound: bool, remote_port: u16) -> (i32, Vec<u8>) {
+        self.run_input(inbound, &self.packet_input(inbound, remote_port))
+    }
+
+    fn run_input(&self, inbound: bool, input: &[u8]) -> (i32, Vec<u8>) {
         let name = if inbound {
             "flowcone_tcx_ingress_a"
         } else {
@@ -277,7 +296,7 @@ impl GameGc {
         let mut output = vec![0u8; input.len() + 64];
         let result = program
             .test_run(TestRunOptions {
-                data_in: Some(&input),
+                data_in: Some(input),
                 data_out: Some(&mut output),
                 ..Default::default()
             })
@@ -383,6 +402,47 @@ fn udp_packet(
     }
     packet.extend_from_slice(&udp);
     packet
+}
+
+// Split the existing checksummed datagram into two valid 16-byte fragments.
+// UDP length/checksum still describe the complete datagram, as on the wire.
+fn udp_fragment(family: Family, packet: &[u8], id: u32, tail: bool) -> Vec<u8> {
+    let udp = match family {
+        Family::V4 => 34,
+        Family::V6 => 54,
+    };
+    let payload = if tail {
+        &packet[udp + 16..]
+    } else {
+        &packet[udp..udp + 16]
+    };
+    let mut fragment = packet[..udp].to_vec();
+    match family {
+        Family::V4 => {
+            fragment[16..18].copy_from_slice(&36u16.to_be_bytes());
+            fragment[18..20].copy_from_slice(&(id as u16).to_be_bytes());
+            fragment[20..22].copy_from_slice(&(if tail { 2u16 } else { 0x2000 }).to_be_bytes());
+            fragment[24..26].fill(0);
+            let sum = checksum(&fragment[14..34]);
+            fragment[24..26].copy_from_slice(&sum.to_be_bytes());
+        }
+        Family::V6 => {
+            fragment[18..20].copy_from_slice(&24u16.to_be_bytes());
+            fragment[20] = 44;
+            fragment.extend_from_slice(&[17, 0]);
+            fragment.extend_from_slice(&(if tail { 16u16 } else { 1 }).to_be_bytes());
+            fragment.extend_from_slice(&id.to_be_bytes());
+        }
+    }
+    fragment.extend_from_slice(payload);
+    fragment
+}
+
+fn fragment_id(family: Family, packet: &[u8]) -> u32 {
+    match family {
+        Family::V4 => u32::from(u16::from_be_bytes(packet[18..20].try_into().unwrap())),
+        Family::V6 => u32::from_be_bytes(packet[58..62].try_into().unwrap()),
+    }
 }
 
 // Exercise the real allocation gate, including the ordinary fast path while
@@ -523,6 +583,12 @@ fn expired_cleanup_and_reuse(test: &mut GameGc) {
 }
 
 fn drained_partial_publications_are_collected(test: &mut GameGc) {
+    let epoch_index = match test.family {
+        Family::V4 => ALLOC_RETRY_EPOCH_V4_INDEX,
+        Family::V6 => ALLOC_RETRY_EPOCH_V6_INDEX,
+    };
+    let released_family = 1u8 << epoch_index;
+    test.collector.take_reclaimed_families(); // Discard earlier scenarios' releases.
     for (phase, port) in [
         (LEASE_PENDING, PUBLIC_PORT.to_be()),
         (LEASE_PENDING, 0),
@@ -539,6 +605,7 @@ fn drained_partial_publications_are_collected(test: &mut GameGc) {
         pending.seen = old;
         test.set_binding(false, pending);
         let external_port = if port == 0 { 0 } else { PUBLIC_PORT };
+        let epoch_before = test.allocator_epoch.get(&epoch_index, 0).unwrap();
         assert_eq!(test.collect_port_raw(now, external_port), GC_RETRY);
         assert_eq!(test.binding(false), Some(pending));
         assert_eq!(test.binding(true), Some(inbound));
@@ -556,10 +623,29 @@ fn drained_partial_publications_are_collected(test: &mut GameGc) {
                 "port-zero request cannot unlink IB"
             );
             assert!(test.occupied());
+            assert_eq!(
+                test.collector.take_reclaimed_families(),
+                0,
+                "OB-only deletion must not invalidate allocator backoff"
+            );
+            assert_eq!(
+                test.allocator_epoch.get(&epoch_index, 0).unwrap(),
+                epoch_before
+            );
             assert_eq!(test.collect_raw(now), GC_REMOVED);
         }
         assert_eq!(test.binding(true), None);
         assert!(!test.occupied());
+        assert_eq!(
+            test.collector.take_reclaimed_families(),
+            released_family,
+            "only deleting the IB owner reports actual family capacity release"
+        );
+        assert_eq!(
+            test.collector.take_reclaimed_families(),
+            0,
+            "release bits drain once"
+        );
         test.quiescence.wait().unwrap();
         test.collector.open_gate().unwrap();
         test.packet(false, GAME_PORT);
@@ -662,6 +748,384 @@ fn retired_nodes_wait_for_controlled_unlink(test: &mut GameGc) {
     );
 }
 
+fn fragment_cache_publication_and_pressure(test: &mut GameGc) {
+    const ID: u32 = 0x1234;
+    const { assert!(ID > FRAG_MAP_ENTRIES) };
+    let family = test.family;
+    let input = test.packet_input(false, GAME_PORT);
+    let first = udp_fragment(family, &input, ID, false);
+    let tail = udp_fragment(family, &input, ID, true);
+    let unseen = udp_fragment(family, &input, ID + 1, false);
+    let ingress = udp_fragment(family, &test.packet_input(true, GAME_PORT), ID, false);
+    let map_name = format!("FRAG_OUT_V{}", family.number());
+    let ingress_name = format!("FRAG_IN_V{}", family.number());
+    let old = crate::get_monotonic_coarse_sec()
+        .checked_sub(11)
+        .expect("kernel uptime must exceed the 10-second fragment TTL");
+    let pressure_flags = |test: &GameGc| {
+        ["GC_FLAGS", "PORT_FLAGS"].map(|name| {
+            Array::<_, u32>::try_from(test.plane.bpf.map(name).unwrap())
+                .unwrap()
+                .get(&0, 0)
+                .unwrap()
+        })
+    };
+
+    macro_rules! exercise {
+        ($key:expr, $value:ty, $public_ip:expr, $bad_ip:expr, $key_id:expr) => {{
+            let key = $key;
+            let mut unseen_key = key;
+            unseen_key.id = ($key_id)(ID + 1);
+            let mut ingress_key = key;
+            ingress_key.src = key.dst;
+            ingress_key.dst = $public_ip;
+            let (action, output) = test.run_input(false, &first);
+            assert_eq!(action, -1, "{family:?}: first fragment must translate");
+            let published = get::<_, $value>(&test.plane.bpf, &map_name, &key).unwrap();
+            assert_eq!(published.ip, $public_ip);
+            assert_eq!(fragment_id(family, &output), u32::from(published.wan_id));
+
+            let mut expired = published;
+            expired.last_seen = old;
+            insert(&mut test.plane.bpf, &map_name, key, expired);
+            assert_eq!(test.run_input(false, &tail).0, 2, "expired tail must drop");
+            assert_eq!(
+                get::<_, $value>(&test.plane.bpf, &map_name, &key),
+                Some(expired),
+                "{family:?}: expired tail must retain the exact cache node"
+            );
+            let (action, output) = test.run_input(false, &first);
+            assert_eq!(action, -1);
+            let refreshed = get::<_, $value>(&test.plane.bpf, &map_name, &key).unwrap();
+            assert_eq!(refreshed.ip, published.ip);
+            assert_eq!(
+                refreshed.wan_id, published.wan_id,
+                "duplicate first must reuse ID"
+            );
+            assert_ne!(
+                refreshed.last_seen, old,
+                "OPEN duplicate must refresh in place"
+            );
+            assert_eq!(fragment_id(family, &output), u32::from(published.wan_id));
+            let (action, output) = test.run_input(false, &tail);
+            assert_eq!(action, -1);
+            assert_eq!(fragment_id(family, &output), u32::from(published.wan_id));
+            let address = match family {
+                Family::V4 => 26..30,
+                Family::V6 => 22..38,
+            };
+            assert_eq!(
+                &output[address.clone()],
+                &family.public_ip()[..address.len()]
+            );
+
+            // A key reused for a different target cannot overwrite IP, ID or time.
+            // Only an expired conflict should request controlled reclamation.
+            for stale in [false, true] {
+                let mut conflict = refreshed;
+                conflict.ip = $bad_ip;
+                conflict.last_seen = if stale {
+                    old
+                } else {
+                    crate::get_monotonic_coarse_sec().wrapping_add(30)
+                };
+                insert(&mut test.plane.bpf, &map_name, key, conflict);
+                for name in ["GC_FLAGS", "PORT_FLAGS"] {
+                    Array::<_, u32>::try_from(test.plane.bpf.map_mut(name).unwrap())
+                        .unwrap()
+                        .set(0, &0, 0)
+                        .unwrap();
+                }
+                assert_eq!(test.run_input(false, &first).0, 2);
+                assert_eq!(
+                    get::<_, $value>(&test.plane.bpf, &map_name, &key),
+                    Some(conflict)
+                );
+                assert_eq!(pressure_flags(test), [u32::from(stale); 2]);
+            }
+
+            insert(&mut test.plane.bpf, &map_name, key, expired);
+            test.collector.close_gate().unwrap();
+            test.quiescence.wait().unwrap();
+            assert_eq!(
+                test.run_input(false, &first).0,
+                2,
+                "CLOSED prevents refresh"
+            );
+            assert_eq!(
+                get::<_, $value>(&test.plane.bpf, &map_name, &key),
+                Some(expired)
+            );
+            assert_eq!(
+                test.run_input(false, &unseen).0,
+                2,
+                "CLOSED prevents publication"
+            );
+            assert_eq!(
+                get::<_, $value>(&test.plane.bpf, &map_name, &unseen_key),
+                None
+            );
+            assert_eq!(
+                test.run_input(true, &ingress).0,
+                2,
+                "CLOSED prevents ingress publication"
+            );
+            assert_eq!(
+                get::<_, $value>(&test.plane.bpf, &ingress_name, &ingress_key),
+                None
+            );
+            test.packet(false, GAME_PORT);
+            test.packet(true, GAME_PORT);
+            test.quiescence.wait().unwrap();
+            test.collector.open_gate().unwrap();
+
+            // Fill a HASH exactly to capacity. A new first fragment must fail
+            // without letting kernel LRU reclaim an unrelated active cache node.
+            assert_eq!(test.run_input(false, &first).0, -1);
+            let active = get::<_, $value>(&test.plane.bpf, &map_name, &key).unwrap();
+            for id in 0..FRAG_MAP_ENTRIES - 1 {
+                let mut filler = key;
+                filler.id = ($key_id)(id);
+                insert(&mut test.plane.bpf, &map_name, filler, active);
+            }
+            assert_eq!(
+                test.run_input(false, &unseen).0,
+                2,
+                "full HASH cannot evict to publish"
+            );
+            assert_eq!(
+                get::<_, $value>(&test.plane.bpf, &map_name, &unseen_key),
+                None
+            );
+            assert_eq!(
+                get::<_, $value>(&test.plane.bpf, &map_name, &key),
+                Some(active)
+            );
+            assert_eq!(
+                test.run_input(false, &first).0,
+                -1,
+                "full HASH still refreshes an existing key"
+            );
+            let (action, output) = test.run_input(false, &tail);
+            assert_eq!(action, -1, "pressure must preserve the active train");
+            assert_eq!(fragment_id(family, &output), u32::from(active.wan_id));
+        }};
+    }
+    match family {
+        Family::V4 => exercise!(
+            FragKey4 {
+                src: family.key4().ip,
+                dst: u32::from_ne_bytes(family.remote_ip()[..4].try_into().unwrap()),
+                id: (ID as u16).to_be(),
+                proto: 17,
+                _pad: 0,
+                epoch: 0,
+            },
+            FragValue4,
+            u32::from_ne_bytes(family.public_ip()[..4].try_into().unwrap()),
+            0,
+            |id: u32| (id as u16).to_be()
+        ),
+        Family::V6 => exercise!(
+            FragKey6 {
+                src: family.internal_ip(),
+                dst: family.remote_ip(),
+                id: ID,
+                proto: 17,
+                _pad: [0; 3],
+                epoch: 0,
+            },
+            FragValue6,
+            family.public_ip(),
+            [0; 16],
+            |id: u32| id
+        ),
+    }
+    eprintln!("PASS {family:?}: immutable fragment cache, expiry, gate and HASH pressure");
+}
+
+fn allocation_backoff_preserves_hits(test: &mut GameGc) {
+    let family = test.family;
+    let epoch_index = match family {
+        Family::V4 => ALLOC_RETRY_EPOCH_V4_INDEX,
+        Family::V6 => ALLOC_RETRY_EPOCH_V6_INDEX,
+    };
+    let epoch = test.allocator_epoch.get(&epoch_index, 0).unwrap();
+    let map_name = format!("ALLOC_BACKOFF_V{}", family.number());
+    let set_backoff = |test: &mut GameGc, value| {
+        let mut backoff = PerCpuArray::<_, AllocationBackoff>::try_from(
+            test.plane.bpf.map_mut(&map_name).unwrap(),
+        )
+        .unwrap();
+        let cpus = backoff.get(&0, 0).unwrap().len();
+        backoff
+            .set(0, PerCpuValues::try_from(vec![value; cpus]).unwrap(), 0)
+            .unwrap();
+    };
+    let input = udp_packet(
+        family,
+        family.internal_ip(),
+        family.remote_ip(),
+        INTERNAL_PORT + 1,
+        GAME_PORT,
+    );
+    let created = |test: &GameGc| -> Option<Binding> {
+        let name = test.map_name(false);
+        match family {
+            Family::V4 => {
+                let mut key = family.key4();
+                key.port = (INTERNAL_PORT + 1).to_be();
+                get::<_, BindingValue4>(&test.plane.bpf, &name, &key).map(Into::into)
+            }
+            Family::V6 => {
+                let mut key = family.key6();
+                key.port = (INTERNAL_PORT + 1).to_be();
+                get::<_, BindingValue6>(&test.plane.bpf, &name, &key).map(Into::into)
+            }
+        }
+    };
+
+    // A genuinely exhausted one-port pool must clean up Pending and record
+    // the 100ms deadline, rather than merely returning a drop from the gate.
+    set_backoff(test, AllocationBackoff::default());
+    assert!(test.occupied());
+    assert_eq!(created(test), None);
+    let established = (test.binding(false), test.binding(true));
+    let now_ns = || {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::MonotonicCoarse);
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    };
+    let before = now_ns();
+    let action = test.run_input(false, &input).0;
+    let after = now_ns();
+    assert_eq!(action, 2, "full pool must reject cold creation");
+    let failed = created(test).expect("failed allocation retains a controlled-unlink tombstone");
+    assert_eq!(failed.port, 0);
+    assert_eq!(
+        failed.state & LEASE_PHASE_MASK,
+        LEASE_RETIRED,
+        "failed full scan must retire its Pending OB"
+    );
+    assert_eq!((test.binding(false), test.binding(true)), established);
+    assert!(
+        test.occupied(),
+        "failed allocation cannot release the live owner"
+    );
+    let states =
+        PerCpuArray::<_, AllocationBackoff>::try_from(test.plane.bpf.map(&map_name).unwrap())
+            .unwrap()
+            .get(&0, 0)
+            .unwrap();
+    let recorded: Vec<_> = states
+        .iter()
+        .filter(|state| state.retry_after_ns != 0)
+        .collect();
+    assert!(
+        !recorded.is_empty(),
+        "a failed full scan must record a per-CPU deadline"
+    );
+    for state in recorded {
+        assert_eq!(state.epoch, epoch);
+        assert!(
+            (before + ALLOC_RETRY_BACKOFF_NS..=after + ALLOC_RETRY_BACKOFF_NS)
+                .contains(&state.retry_after_ns),
+            "the real scan failure must record the configured 100ms retry interval"
+        );
+    }
+
+    // Reclaim only the failed endpoint through the normal two-GP protocol.
+    // Its outbound-only tombstone must not claim that any public port was freed.
+    test.collector.take_reclaimed_families();
+    test.collector.close_gate().unwrap();
+    test.quiescence.wait().unwrap();
+    assert_eq!(
+        test.collector
+            .run(&GcRequest {
+                ip: family.internal_ip(),
+                port: (INTERNAL_PORT + 1).to_be(),
+                external_port: 0,
+                family: family.number(),
+                now: crate::get_monotonic_coarse_sec(),
+                timeout: TIMEOUT,
+            })
+            .unwrap(),
+        GC_REMOVED
+    );
+    test.quiescence.wait().unwrap();
+    test.collector.open_gate().unwrap();
+    assert_eq!(created(test), None);
+    assert_eq!(test.collector.take_reclaimed_families(), 0);
+    assert_eq!(test.allocator_epoch.get(&epoch_index, 0).unwrap(), epoch);
+
+    // Keep the established mapping and expose one genuinely free public port.
+    {
+        let mut config =
+            Array::<_, GlobalConfig>::try_from(test.plane.bpf.map_mut("CONFIG").unwrap()).unwrap();
+        for index in [0, 1] {
+            let mut value = config.get(&index, 0).unwrap();
+            match family {
+                Family::V4 => value.max_port4 = PUBLIC_PORT + 1,
+                Family::V6 => value.max_port6 = PUBLIC_PORT + 1,
+            }
+            config.set(index, &value, 0).unwrap();
+        }
+    }
+    let deadline = AllocationBackoff {
+        epoch,
+        retry_after_ns: u64::MAX,
+    };
+    set_backoff(test, deadline);
+    test.packet(false, GAME_PORT);
+    test.packet(true, GAME_PORT);
+    assert_eq!(
+        test.run_input(false, &input).0,
+        2,
+        "active deadline suppresses cold creation"
+    );
+    assert_eq!(created(test), None);
+    assert!(
+        PerCpuArray::<_, AllocationBackoff>::try_from(test.plane.bpf.map(&map_name).unwrap())
+            .unwrap()
+            .get(&0, 0)
+            .unwrap()
+            .iter()
+            .all(|value| *value == deadline)
+    );
+    {
+        let other = epoch_index ^ 1;
+        let previous = test.allocator_epoch.get(&other, 0).unwrap();
+        test.allocator_epoch
+            .set(other, &previous.wrapping_add(1), 0)
+            .unwrap();
+    }
+    assert_eq!(
+        test.run_input(false, &input).0,
+        2,
+        "other-family epoch cannot lift backoff"
+    );
+    assert_eq!(created(test), None);
+    test.allocator_epoch
+        .set(epoch_index, &epoch.wrapping_add(1), 0)
+        .unwrap();
+    let (action, output) = test.run_input(false, &input);
+    assert_eq!(action, -1, "same-family epoch must resume cold allocation");
+    assert_eq!(created(test).unwrap().port, (PUBLIC_PORT + 1).to_be());
+    let (address, udp) = match family {
+        Family::V4 => (26..30, 34),
+        Family::V6 => (22..38, 54),
+    };
+    assert_eq!(
+        &output[address.clone()],
+        &family.public_ip()[..address.len()]
+    );
+    assert_eq!(&output[udp..udp + 2], &(PUBLIC_PORT + 1).to_be_bytes());
+    test.packet(false, GAME_PORT);
+    test.packet(true, GAME_PORT);
+    eprintln!(
+        "PASS {family:?}: real full-pool backoff, established hits and family epoch recovery"
+    );
+}
+
 #[test]
 #[ignore = "requires root, disposable network namespace and rebuilt embedded BPF"]
 fn embedded_bpf_game_udp_gc_regressions() {
@@ -676,5 +1140,7 @@ fn embedded_bpf_game_udp_gc_regressions() {
         drained_partial_publications_are_collected(&mut test);
         promotion_without_clock_change_blocks_short_expiry(&mut test);
         retired_nodes_wait_for_controlled_unlink(&mut test);
+        fragment_cache_publication_and_pressure(&mut test);
+        allocation_backoff_preserves_hits(&mut test);
     }
 }

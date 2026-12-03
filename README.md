@@ -203,7 +203,7 @@ config flowcone 'config'
 - **协议覆盖范围**：FlowCone 专注于 UDP 报文的 EIM/EIF 状态转换与端口保持（含 RFC 5508 ICMP/ICMPv6 差错报文关联翻译）。常规 TCP 与普通 ICMP 请求报文仍由系统原生 Netfilter/fw4 状态机与 Masquerade 处理。
 - **硬件流表卸载 (Hardware Flow Offload)**：硬件加速（PPE / DSA）会直接绕过 CPU 网络层及 TC 钩子，导致 FlowCone 无法截获并翻译报文。使用 FlowCone 时**必须关闭硬件流表卸载**；软件流表（Software Flow Offload）可正常兼容。
 - **Hairpin NAT**：当前未在 LAN 侧网络接口配置 TC 入口，未实现 RFC 4787 REQ-9 要求的局域网回流（Hairpin）。从局域网内直接访问本路由器 WAN 口公网 IP 及映射端口不会经过 FlowCone 转换。
-- **IP 分片**：支持 IPv4/IPv6 首片建表与后续分片缓存映射（LRU 缓存容量为 4096）。若后续分片先于首片到达且没有有效缓存映射，不能完成转换，依赖上层重传；这不满足 RFC 4787 REQ-14 对乱序分片的要求。
+- **IP 分片**：支持 IPv4/IPv6 首片建表与后续分片缓存映射，每个方向、每个协议族的预分配 HASH 容量为 4096。缓存满时丢弃无法发布状态的首片，并触发过期条目的受控回收，不淘汰仍被并发报文读取的节点。若后续分片先于首片到达且没有有效缓存映射，不能完成转换，依赖上层重传；这不满足 RFC 4787 REQ-14 对乱序分片的要求。
 
 ---
 

@@ -7,10 +7,11 @@ use aya_ebpf::{
     helpers::{
         bpf_csum_diff, bpf_ktime_get_coarse_ns, bpf_loop, bpf_sk_lookup_udp, bpf_sk_release,
     },
-    maps::{Array, HashMap},
+    maps::{Array, HashMap, PerCpuArray},
     programs::TcContext,
 };
 use flowcone_common::{
+    ALLOC_RETRY_EPOCH_V4_INDEX, ALLOC_RETRY_EPOCH_V6_INDEX, AllocationBackoff,
     BINDING_FLAG_SHORT_LIVED, BINDING_GATE_OPEN, BindingValue4, BindingValue6, EndpointKey4,
     EndpointKey6, GlobalConfig, LEASE_ACTIVE, LEASE_LONG_LIVED, LEASE_PENDING, LEASE_RETIRED,
     PER_CPU_PORT_CACHE_CAP, SESSION_EVENT_RETIRED, SessionEvent4, SessionEvent6, lease_phase,
@@ -19,15 +20,58 @@ use flowcone_common::{
 
 use crate::parsing::{copy_ipv6, ipv6_eq};
 use crate::{
-    BINDING_GATE, BITMAP_EVEN_V4, BITMAP_EVEN_V6, BITMAP_ODD_V4, BITMAP_ODD_V6, BPF_F_IPV6,
-    BPF_F_MARK_MANGLED_0, BPF_F_PSEUDO_HDR, BPF_NOEXIST, CSUM_FIELD_U16, CSUM_FIELD_U32, GC_FLAGS,
-    INBOUND_BINDINGS_V4, INBOUND_BINDINGS_V6, IPV4_CSUM_OFFSET, LOCAL_PORT_CACHE_V4,
-    LOCAL_PORT_CACHE_V6, OUTBOUND_BINDINGS_V4, OUTBOUND_BINDINGS_V6, PORT_FLAGS, RESERVED_V4,
-    RESERVED_V6, SESSION_EVENTS_V4, SESSION_EVENTS_V6, UDP_CSUM_OFFSET,
+    ALLOC_BACKOFF_V4, ALLOC_BACKOFF_V6, ALLOC_RETRY_EPOCH, BINDING_GATE, BITMAP_EVEN_V4,
+    BITMAP_EVEN_V6, BITMAP_ODD_V4, BITMAP_ODD_V6, BPF_F_IPV6, BPF_F_MARK_MANGLED_0,
+    BPF_F_PSEUDO_HDR, BPF_NOEXIST, CSUM_FIELD_U16, CSUM_FIELD_U32, GC_FLAGS, INBOUND_BINDINGS_V4,
+    INBOUND_BINDINGS_V6, IPV4_CSUM_OFFSET, LOCAL_PORT_CACHE_V4, LOCAL_PORT_CACHE_V6,
+    OUTBOUND_BINDINGS_V4, OUTBOUND_BINDINGS_V6, PORT_FLAGS, RESERVED_V4, RESERVED_V6,
+    SESSION_EVENTS_V4, SESSION_EVENTS_V6, UDP_CSUM_OFFSET,
 };
 
 const EEXIST_ERR: i32 = -17;
 const PROBE_SLOTS_PER_PARITY: u32 = 8;
+const PORT_SCAN_ABORTED: u64 = 1 << 32;
+
+#[inline(always)]
+fn allocation_retry_epoch(family_index: u32) -> u64 {
+    ALLOC_RETRY_EPOCH
+        .get_ptr(family_index)
+        .map(|ptr| unsafe { atomic_load_u64(ptr) })
+        .unwrap_or(0)
+}
+
+/// Called only for a missing OB, before Pending insertion. Zero/invalidated
+/// deadlines avoid an extra clock helper on ordinary successful creation.
+#[inline(always)]
+fn allocation_is_suppressed(
+    backoff_map: &PerCpuArray<AllocationBackoff>,
+    family_index: u32,
+) -> bool {
+    let Some(ptr) = backoff_map.get_ptr_mut(0) else {
+        return false;
+    };
+    let backoff = unsafe { core::ptr::read_volatile(ptr) };
+    if backoff.retry_after_ns == 0 {
+        return false;
+    }
+    let epoch = allocation_retry_epoch(family_index);
+    if backoff.needs_time(epoch) && backoff.suppresses(epoch, unsafe { bpf_ktime_get_coarse_ns() })
+    {
+        return true;
+    }
+    // Expired or invalidated deadlines must not keep adding clock reads.
+    unsafe { core::ptr::write_volatile(&mut (*ptr).retry_after_ns, 0) };
+    false
+}
+
+#[inline(always)]
+fn record_allocation_scan_failure(backoff_map: &PerCpuArray<AllocationBackoff>, epoch: u64) {
+    if let Some(ptr) = backoff_map.get_ptr_mut(0) {
+        let backoff =
+            AllocationBackoff::after_full_scan_failure(epoch, unsafe { bpf_ktime_get_coarse_ns() });
+        unsafe { core::ptr::write_volatile(ptr, backoff) };
+    }
+}
 
 #[inline(always)]
 pub fn now_sec() -> u32 {
@@ -840,7 +884,9 @@ macro_rules! impl_alloc_port {
         $reserved_map:ident,
         $inbound_map:ident,
         $pick_slot:ident,
-        $push_exhausted:ident
+        $push_exhausted:ident,
+        $backoff_map:ident,
+        $epoch_index:expr
     ) => {
         #[inline(never)]
         pub fn $exact_name(
@@ -942,7 +988,7 @@ macro_rules! impl_alloc_port {
                 // Leave a concurrent owner's bitmap/cache state alone.
                 Err(EEXIST_ERR) => 0,
                 Err(_) => {
-                    scan.allocated = 1u64 << 32;
+                    scan.allocated = PORT_SCAN_ABORTED;
                     1 // Scanning cannot repair a map/resource error.
                 }
             }
@@ -961,6 +1007,7 @@ macro_rules! impl_alloc_port {
             };
             let map = if even { &$even_map } else { &$odd_map };
             let Some(ptr) = map.get_ptr(slot) else {
+                scan.allocated = PORT_SCAN_ABORTED;
                 return 1;
             };
             let free = !unsafe { core::ptr::read_volatile(ptr) };
@@ -972,12 +1019,13 @@ macro_rules! impl_alloc_port {
             scan.even = even;
             // Each word has at most 64 candidates. A helper loop keeps candidate
             // retries bounded without multiplying verifier branch states.
-            unsafe {
-                bpf_loop(64, $bit_name as *mut core::ffi::c_void, raw, 0);
-            }
+            let visited = unsafe { bpf_loop(64, $bit_name as *mut core::ffi::c_void, raw, 0) };
             // The nested callback mutably borrows the same context. End the
             // outer borrow before the helper and reborrow after it returns.
-            let scan = unsafe { &*raw.cast::<PortScan<'_, $wan_arg_ty, $val_ty>>() };
+            let scan = unsafe { &mut *raw.cast::<PortScan<'_, $wan_arg_ty, $val_ty>>() };
+            if visited != 64 && scan.allocated == 0 {
+                scan.allocated = PORT_SCAN_ABORTED;
+            }
             if scan.allocated != 0 { 1 } else { 0 }
         }
 
@@ -988,7 +1036,7 @@ macro_rules! impl_alloc_port {
             min_max: u32,
             seed: u32,
             in_val: &$val_ty,
-        ) -> u32 {
+        ) -> u64 {
             let min = (min_max & 0xffff) as u16;
             let max = (min_max >> 16) as u16;
             let start_slot = (min >> 7) as u32;
@@ -1011,15 +1059,19 @@ macro_rules! impl_alloc_port {
             };
             // SAFETY: span <= PORT_BITMAP_SLOTS, callback returns only 0/1,
             // and neither callback nor context outlives this synchronous helper.
-            unsafe {
+            let visited = unsafe {
                 bpf_loop(
                     span * 2,
                     $scan_name as *mut core::ffi::c_void,
                     (&mut scan as *mut PortScan<'_, $wan_arg_ty, $val_ty>).cast(),
                     0,
-                );
+                )
+            };
+            if visited != (span * 2) as i64 && scan.allocated == 0 {
+                PORT_SCAN_ABORTED
+            } else {
+                scan.allocated
             }
-            scan.allocated as u32
         }
 
         #[inline(never)]
@@ -1085,14 +1137,20 @@ macro_rules! impl_alloc_port {
             }
 
             let seed = (start_off << 1) | ((!pref_even) as u32);
+            // Snapshot before scanning: reclamation racing this scan must also
+            // invalidate a failure that is only published after reclamation.
+            let epoch = allocation_retry_epoch($epoch_index);
             let claimed = $slow_name(ctx, wan_ip, min_max, seed, in_val);
             if claimed != 0 {
-                return claimed;
+                return claimed as u32;
             }
+            // Only a complete scan with no port starts a cooldown. Invalid pool
+            // bounds, contention before allocation, and scan errors do not.
+            record_allocation_scan_failure(&$backoff_map, epoch);
 
             if let Some(p) = PORT_FLAGS.get_ptr_mut(0) {
                 unsafe {
-                    if atomic_cmpxchg_u32(p, 0, 1) == 0 {
+                    if atomic_load_u32(p) == 0 && atomic_cmpxchg_u32(p, 0, 1) == 0 {
                         $push_exhausted();
                     }
                 }
@@ -1119,7 +1177,9 @@ impl_alloc_port!(
     RESERVED_V4,
     INBOUND_BINDINGS_V4,
     pick_bitmap_port_v4,
-    push_port_exhausted_v4
+    push_port_exhausted_v4,
+    ALLOC_BACKOFF_V4,
+    ALLOC_RETRY_EPOCH_V4_INDEX
 );
 
 impl_alloc_port!(
@@ -1139,7 +1199,9 @@ impl_alloc_port!(
     RESERVED_V6,
     INBOUND_BINDINGS_V6,
     pick_bitmap_port_v6,
-    push_port_exhausted_v6
+    push_port_exhausted_v6,
+    ALLOC_BACKOFF_V6,
+    ALLOC_RETRY_EPOCH_V6_INDEX
 );
 
 macro_rules! impl_lookup_inbound {
@@ -1408,7 +1470,9 @@ macro_rules! impl_get_or_create_mapping {
         $ip_eq:expr,
         $wan_ip:ident,
         $min_port:expr,
-        $max_port:expr
+        $max_port:expr,
+        $backoff_map:ident,
+        $epoch_index:expr
     ) => {
         #[inline(always)]
         pub fn $lookup_name(
@@ -1470,6 +1534,9 @@ macro_rules! impl_get_or_create_mapping {
                 OutboundInspect::Valid(port) => return port as u32,
                 OutboundInspect::Busy => return 0,
                 OutboundInspect::Missing => {
+                    if allocation_is_suppressed(&$backoff_map, $epoch_index) {
+                        return 0;
+                    }
                     let Some((val, pending)) =
                         insert_pending_outbound(&$ob_map, ep_key, wan_ip, flags)
                     else {
@@ -1704,7 +1771,9 @@ impl_get_or_create_mapping!(
     |a: &u32, b: &u32| *a == *b,
     wan_ip4,
     |cfg: &GlobalConfig| cfg.min_port4,
-    |cfg: &GlobalConfig| cfg.max_port4
+    |cfg: &GlobalConfig| cfg.max_port4,
+    ALLOC_BACKOFF_V4,
+    ALLOC_RETRY_EPOCH_V4_INDEX
 );
 
 impl_get_or_create_mapping!(
@@ -1737,5 +1806,7 @@ impl_get_or_create_mapping!(
     |a: &[u8; 16], b: &[u8; 16]| ipv6_eq(a, b),
     wan_ip6,
     |cfg: &GlobalConfig| cfg.min_port6,
-    |cfg: &GlobalConfig| cfg.max_port6
+    |cfg: &GlobalConfig| cfg.max_port6,
+    ALLOC_BACKOFF_V6,
+    ALLOC_RETRY_EPOCH_V6_INDEX
 );

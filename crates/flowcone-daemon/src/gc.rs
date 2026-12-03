@@ -7,7 +7,8 @@ use aya::Ebpf;
 use aya::maps::{Array, MapData};
 use aya::programs::{SocketFilter, TestRun, TestRunOptions};
 use flowcone_common::{
-    BINDING_GATE_CLOSED, BINDING_GATE_OPEN, GC_KEEP, GC_REMOVED, GC_RETRY, GcRequest,
+    BINDING_GATE_CLOSED, BINDING_GATE_OPEN, GC_KEEP, GC_PORT_REMOVED, GC_REMOVED, GC_RETRY,
+    GcRequest,
 };
 use std::cell::Cell;
 
@@ -17,8 +18,10 @@ const PROGRAM_NAME: &str = "flowcone_gc";
 pub struct GcRunner {
     program: SocketFilter,
     gate: Array<MapData, u32>,
+    allocator_epoch: Array<MapData, u64>,
     closed: bool,
     batch_failed: Cell<bool>,
+    reclaimed_families: Cell<u8>,
 }
 
 impl GcRunner {
@@ -45,6 +48,11 @@ impl GcRunner {
             .ok_or("map BINDING_GATE not found")?
             .try_into()
             .map_err(|e| format!("open binding admission gate: {e}"))?;
+        let allocator_epoch = bpf
+            .take_map("ALLOC_RETRY_EPOCH")
+            .ok_or("map ALLOC_RETRY_EPOCH not found")?
+            .try_into()
+            .map_err(|e| format!("open allocator retry epoch: {e}"))?;
         let closed = gate
             .get(&0, 0)
             .map_err(|e| format!("read binding admission gate: {e}"))?
@@ -52,8 +60,10 @@ impl GcRunner {
         Ok(Self {
             program,
             gate,
+            allocator_epoch,
             closed,
             batch_failed: Cell::new(false),
+            reclaimed_families: Cell::new(0),
         })
     }
 
@@ -78,6 +88,26 @@ impl GcRunner {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Transfer true port releases to the owner; closing a retry never clears them.
+    pub(crate) fn take_reclaimed_families(&self) -> u8 {
+        self.reclaimed_families.replace(0)
+    }
+
+    pub(crate) fn fail_batch(&self) {
+        self.batch_failed.set(true);
+    }
+
+    /// Wake cold allocators after a pool change or physical binding reclamation.
+    pub(crate) fn advance_allocator_epoch(&mut self, family: u32) -> Result<(), String> {
+        let epoch = self
+            .allocator_epoch
+            .get(&family, 0)
+            .map_err(|e| format!("read allocator retry epoch: {e}"))?;
+        self.allocator_epoch
+            .set(family, &epoch.wrapping_add(1), 0)
+            .map_err(|e| format!("advance allocator retry epoch: {e}"))
     }
 
     pub(crate) fn batch_failed(&self) -> bool {
@@ -117,6 +147,18 @@ impl GcRunner {
                 format!("run {PROGRAM_NAME}: {e}")
             })?;
         match result.return_value {
+            GC_PORT_REMOVED => {
+                let family = match request.family {
+                    4 => 1,
+                    6 => 2,
+                    _ => 0,
+                };
+                self.reclaimed_families
+                    .set(self.reclaimed_families.get() | family);
+                // Preserve existing session-removal counts without waking
+                // allocators for outbound-only cleanup.
+                Ok(GC_REMOVED)
+            }
             GC_KEEP | GC_REMOVED => Ok(result.return_value),
             GC_RETRY => {
                 self.batch_failed.set(true);

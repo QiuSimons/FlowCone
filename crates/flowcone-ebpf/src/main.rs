@@ -14,16 +14,16 @@ use aya_ebpf::{
     bindings::{__sk_buff, BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT, TC_ACT_UNSPEC},
     helpers::bpf_get_smp_processor_id,
     macros::{classifier, map},
-    maps::{Array, HashMap, LruHashMap, PerCpuArray, ProgramArray, RingBuf},
+    maps::{Array, HashMap, PerCpuArray, ProgramArray, RingBuf},
     programs::TcContext,
 };
 use core::mem;
 use flowcone_common::{
-    BindingValue4, BindingValue6, ETH_P_IP, ETH_P_IPV6, EndpointKey4, EndpointKey6,
-    FRAG_MAP_ENTRIES, FragKey4, FragKey6, FragValue4, FragValue6, GlobalConfig, IPPROTO_DSTOPTS,
-    IPPROTO_FRAGMENT, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_UDP, MAX_BINDINGS, PORT_BITMAP_SLOTS,
-    PORT_STATE_ENTRIES, PerCpuPortCache, SESSION_EVENT_RINGBUF_BYTES, csum_replace,
-    format_wan_frag_id, format_wan_ip_id,
+    BINDING_GATE_OPEN, BindingValue4, BindingValue6, ETH_P_IP, ETH_P_IPV6, EndpointKey4,
+    EndpointKey6, FRAG_MAP_ENTRIES, FRAG_TIMEOUT_SEC, FragKey4, FragKey6, FragValue4, FragValue6,
+    GlobalConfig, IPPROTO_DSTOPTS, IPPROTO_FRAGMENT, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_UDP,
+    MAX_BINDINGS, PORT_BITMAP_SLOTS, PORT_STATE_ENTRIES, PerCpuPortCache,
+    SESSION_EVENT_RINGBUF_BYTES, csum_replace, format_wan_frag_id, format_wan_ip_id,
 };
 
 use engine::{
@@ -51,11 +51,7 @@ pub const CSUM_FIELD_U32: u64 = 4;
 pub const IPV4_CSUM_OFFSET: usize = 10;
 pub const UDP_CSUM_OFFSET: usize = 6;
 
-pub const BPF_ANY: u64 = 0;
 pub const BPF_NOEXIST: u64 = 1;
-pub const BPF_F_NO_COMMON_LRU: u32 = 2;
-
-pub const FRAG_TIMEOUT_SEC: u32 = 10;
 
 pub const TARGET_INGRESS: u32 = 0;
 pub const TARGET_EGRESS: u32 = 1;
@@ -180,19 +176,22 @@ pub fn alloc_wan_frag_id() -> u32 {
     }
 }
 
+// Preallocated HASH nodes stay live until daemon GC closes BINDING_GATE,
+// drains first-fragment writers (GP1), deletes expired keys, then drains tail
+// readers (GP2) before reopening. Never replace nodes or delete in packet paths.
 #[map]
-pub static FRAG_IN_V4: LruHashMap<FragKey4, FragValue4> =
-    LruHashMap::with_max_entries(FRAG_MAP_ENTRIES, BPF_F_NO_COMMON_LRU);
+pub static FRAG_IN_V4: HashMap<FragKey4, FragValue4> =
+    HashMap::with_max_entries(FRAG_MAP_ENTRIES, 0);
 #[map]
-pub static FRAG_OUT_V4: LruHashMap<FragKey4, FragValue4> =
-    LruHashMap::with_max_entries(FRAG_MAP_ENTRIES, BPF_F_NO_COMMON_LRU);
+pub static FRAG_OUT_V4: HashMap<FragKey4, FragValue4> =
+    HashMap::with_max_entries(FRAG_MAP_ENTRIES, 0);
 
 #[map]
-pub static FRAG_IN_V6: LruHashMap<FragKey6, FragValue6> =
-    LruHashMap::with_max_entries(FRAG_MAP_ENTRIES, BPF_F_NO_COMMON_LRU);
+pub static FRAG_IN_V6: HashMap<FragKey6, FragValue6> =
+    HashMap::with_max_entries(FRAG_MAP_ENTRIES, 0);
 #[map]
-pub static FRAG_OUT_V6: LruHashMap<FragKey6, FragValue6> =
-    LruHashMap::with_max_entries(FRAG_MAP_ENTRIES, BPF_F_NO_COMMON_LRU);
+pub static FRAG_OUT_V6: HashMap<FragKey6, FragValue6> =
+    HashMap::with_max_entries(FRAG_MAP_ENTRIES, 0);
 
 #[map]
 pub static OUTBOUND_BINDINGS_V4: HashMap<EndpointKey4, BindingValue4> =
@@ -219,7 +218,7 @@ pub static SESSION_EVENTS_V6: RingBuf = RingBuf::with_byte_size(SESSION_EVENT_RI
 #[map]
 pub static GC_FLAGS: Array<u32> = Array::with_max_entries(1, 0);
 
-/// Cold-path allocation admission. Close, drain allocators, unlink, drain readers, open.
+/// Cold-path binding/first-fragment admission. Close, GP1, unlink, GP2, open.
 #[map]
 pub static BINDING_GATE: Array<u32> = Array::with_max_entries(1, 0);
 
@@ -251,10 +250,104 @@ pub static BITMAP_ODD_V6: Array<u64> = Array::with_max_entries(PORT_BITMAP_SLOTS
 pub static PORT_FLAGS: Array<u32> = Array::with_max_entries(1, 0);
 
 #[map]
+pub static ALLOC_RETRY_EPOCH: Array<u64> = Array::with_max_entries(2, 0);
+#[map]
+pub static ALLOC_BACKOFF_V4: PerCpuArray<flowcone_common::AllocationBackoff> =
+    PerCpuArray::with_max_entries(1, 0);
+#[map]
+pub static ALLOC_BACKOFF_V6: PerCpuArray<flowcone_common::AllocationBackoff> =
+    PerCpuArray::with_max_entries(1, 0);
+
+#[map]
 pub static LOCAL_PORT_CACHE_V4: PerCpuArray<PerCpuPortCache> = PerCpuArray::with_max_entries(1, 0);
 
 #[map]
 pub static LOCAL_PORT_CACHE_V6: PerCpuArray<PerCpuPortCache> = PerCpuArray::with_max_entries(1, 0);
+
+/// Shared exceptional-recovery latch: the v4 exhaustion sentinel wakes the
+/// daemon for either family; GC_FLAGS also requests fragment reclamation.
+#[inline(always)]
+fn signal_fragment_pressure() {
+    let _ = GC_FLAGS.set(0, &1, 0);
+    if let Some(p) = PORT_FLAGS.get_ptr_mut(0) {
+        unsafe {
+            if core::ptr::read_volatile(p) != 0 {
+                return;
+            }
+            let mut prev = 0u32;
+            core::arch::asm!(
+                "w0 = cmpxchg32_32({p} + 0, w0, w2)",
+                p = in(reg) p,
+                inout("r0") prev,
+                in("r2") 1u32,
+                options(nostack),
+            );
+            if prev == 0 {
+                engine::push_event_v4(
+                    &EndpointKey4 {
+                        ip: 0,
+                        port: 0,
+                        _pad: 0,
+                    },
+                    0,
+                    0x8000,
+                );
+            }
+        }
+    }
+}
+
+// Only the timestamp may change after NOEXIST publication. In particular, HASH
+// BPF_ANY replacement can recycle a node while another CPU still reads it.
+macro_rules! track_fragment {
+    ($name:ident, $key:ty, $value:ty, $matches:expr) => {
+        #[inline(always)]
+        fn $name(map: &HashMap<$key, $value>, key: &$key, value: &$value) -> bool {
+            if BINDING_GATE.get(0).copied() != Some(BINDING_GATE_OPEN) {
+                return false;
+            }
+            let ptr = match map.get_ptr_mut(key) {
+                Some(ptr) => ptr,
+                None => {
+                    let inserted = map.insert(key, value, BPF_NOEXIST);
+                    let Some(ptr) = map.get_ptr_mut(key) else {
+                        if inserted.is_err() {
+                            signal_fragment_pressure();
+                        }
+                        return false;
+                    };
+                    ptr
+                }
+            };
+            let old = unsafe { *ptr };
+            if !($matches)(&old, value) {
+                // Reused IDs with stale targets need controlled reclamation;
+                // fresh conflicts must not request scans on every packet.
+                if value.last_seen.saturating_sub(old.last_seen) > FRAG_TIMEOUT_SEC {
+                    signal_fragment_pressure();
+                }
+                return false;
+            }
+            unsafe {
+                (*ptr).last_seen = value.last_seen;
+            }
+            true
+        }
+    };
+}
+
+track_fragment!(
+    track_fragment_v4,
+    FragKey4,
+    FragValue4,
+    |old: &FragValue4, new: &FragValue4| old.ip == new.ip && old.wan_id == new.wan_id
+);
+track_fragment!(
+    track_fragment_v6,
+    FragKey6,
+    FragValue6,
+    |old: &FragValue6, new: &FragValue6| ipv6_eq(&old.ip, &new.ip) && old.wan_id == new.wan_id
+);
 
 #[inline(always)]
 fn ip_big_len_ok(
@@ -1088,6 +1181,12 @@ pub fn flowcone_frag_v6_ingress(ctx: TcContext) -> i32 {
     if !engine::refresh_inbound_v6(target, now, cfg.timeout_sec) {
         return TC_ACT_UNSPEC;
     }
+    if more {
+        let value = init_frag_value6(&new_dst_ip, 0, now);
+        if !track_fragment_v6(&FRAG_IN_V6, &key, &value) {
+            return TC_ACT_SHOT;
+        }
+    }
     let mut old_dst_ip = [0u8; 16];
     copy_ipv6(&mut old_dst_ip, &iph.dst_addr);
     let old_dst_port = udph.dst_port;
@@ -1103,10 +1202,6 @@ pub fn flowcone_frag_v6_ingress(ctx: TcContext) -> i32 {
     ) {
         return TC_ACT_SHOT;
     }
-    if more {
-        let value = init_frag_value6(&new_dst_ip, 0, now);
-        let _ = FRAG_IN_V6.insert(&key, &value, BPF_ANY);
-    }
     let mark = get_mark(&ctx);
     ctx.skb.set_mark(mark | cfg.flowcone_mark);
     TC_ACT_UNSPEC
@@ -1115,10 +1210,16 @@ pub fn flowcone_frag_v6_ingress(ctx: TcContext) -> i32 {
 static ZERO_IP6: [u8; 16] = [0; 16];
 
 #[inline(always)]
-fn insert_frag_bypass_v6(cfg: &GlobalConfig, src: &[u8; 16], dst: &[u8; 16], id: u32, now: u32) {
+fn insert_frag_bypass_v6(
+    cfg: &GlobalConfig,
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    id: u32,
+    now: u32,
+) -> bool {
     let key = make_frag_key6(cfg.frag_epoch, src, dst, id);
     let value = init_frag_value6(core::hint::black_box(&ZERO_IP6), 0, now);
-    let _ = FRAG_OUT_V6.insert(&key, &value, BPF_ANY);
+    track_fragment_v6(&FRAG_OUT_V6, &key, &value)
 }
 
 #[inline(never)]
@@ -1127,6 +1228,9 @@ fn get_frag_out_v6(cfg: &GlobalConfig, src: &[u8; 16], dst: &[u8; 16], id: u32, 
     // into four scalars, exceeding the BPF five-register calling convention.
     let src = core::hint::black_box(src);
     let dst = core::hint::black_box(dst);
+    if BINDING_GATE.get(0).copied() != Some(BINDING_GATE_OPEN) {
+        return 0;
+    }
     let key = make_frag_key6(cfg.frag_epoch, src, dst, id);
     let v_ptr = match FRAG_OUT_V6.get_ptr_mut(&key) {
         Some(ptr) => ptr,
@@ -1134,8 +1238,11 @@ fn get_frag_out_v6(cfg: &GlobalConfig, src: &[u8; 16], dst: &[u8; 16], id: u32, 
             let value = init_frag_value6(&cfg.wan_ip6, alloc_wan_frag_id(), now);
             // Publish before rewriting. On EEXIST, use the concurrent winner;
             // on cache allocation failure, never send an untracked first fragment.
-            let _ = FRAG_OUT_V6.insert(&key, &value, BPF_NOEXIST);
+            let inserted = FRAG_OUT_V6.insert(&key, &value, BPF_NOEXIST);
             let Some(ptr) = FRAG_OUT_V6.get_ptr_mut(&key) else {
+                if inserted.is_err() {
+                    signal_fragment_pressure();
+                }
                 return 0;
             };
             ptr
@@ -1143,6 +1250,9 @@ fn get_frag_out_v6(cfg: &GlobalConfig, src: &[u8; 16], dst: &[u8; 16], id: u32, 
     };
     let value = unsafe { *v_ptr };
     if !ipv6_eq(&value.ip, &cfg.wan_ip6) {
+        if now.saturating_sub(value.last_seen) > FRAG_TIMEOUT_SEC {
+            signal_fragment_pressure();
+        }
         return 0;
     }
     // As in v4, TTL expires orphan tails, not the ID of duplicate first fragments.
@@ -1258,8 +1368,8 @@ fn frag_v6_egress_first(
 
     let Some(udp_rel) = resolve_frag_v6_udp_rel(ctx, &mut data, &mut data_end, frag_rel, next_hdr)
     else {
-        if more {
-            insert_frag_bypass_v6(cfg, &src_ip, &dst_ip, id, now);
+        if more && !insert_frag_bypass_v6(cfg, &src_ip, &dst_ip, id, now) {
+            return FRAG_FIRST_SHOT;
         }
         return FRAG_FIRST_UNSPEC;
     };
@@ -1274,8 +1384,8 @@ fn frag_v6_egress_first(
     };
     let src_port = udph.src_port;
     if bypass_special_udp6(&src_ip, &dst_ip, src_port, udph.dst_port) || udph.check == 0 {
-        if more {
-            insert_frag_bypass_v6(cfg, &src_ip, &dst_ip, id, now);
+        if more && !insert_frag_bypass_v6(cfg, &src_ip, &dst_ip, id, now) {
+            return FRAG_FIRST_SHOT;
         }
         return FRAG_FIRST_UNSPEC;
     }
@@ -1344,7 +1454,7 @@ fn frag_v6_egress_cont(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize, frag_
     let v = unsafe { *v_ptr };
     let now = now_sec();
     if now.saturating_sub(v.last_seen) > FRAG_TIMEOUT_SEC {
-        let _ = FRAG_OUT_V6.remove(&key);
+        // Expired nodes are unlinked only by gated daemon GC.
         return TC_ACT_SHOT;
     }
     unsafe {
@@ -1523,6 +1633,15 @@ pub fn flowcone_frag_v4_ingress(ctx: TcContext) -> i32 {
     if !engine::refresh_inbound_v4(target, now, cfg.timeout_sec) {
         return TC_ACT_UNSPEC;
     }
+    let value = FragValue4 {
+        ip: new_dst_ip,
+        wan_id: 0,
+        _pad: 0,
+        last_seen: now,
+    };
+    if !track_fragment_v4(&FRAG_IN_V4, &key, &value) {
+        return TC_ACT_SHOT;
+    }
     let old_dst_ip = iph.dst_addr;
     let old_dst_port = udph.dst_port;
     iph.dst_addr = new_dst_ip;
@@ -1538,13 +1657,6 @@ pub fn flowcone_frag_v4_ingress(ctx: TcContext) -> i32 {
     ) {
         return TC_ACT_SHOT;
     }
-    let value = FragValue4 {
-        ip: new_dst_ip,
-        wan_id: 0,
-        _pad: 0,
-        last_seen: now,
-    };
-    let _ = FRAG_IN_V4.insert(&key, &value, BPF_ANY);
     let mark = get_mark(&ctx);
     ctx.skb.set_mark(mark | cfg.flowcone_mark);
     TC_ACT_UNSPEC
@@ -1579,6 +1691,9 @@ fn rewrite_frag_v4_egress_first(
     let more = (u16::from_be(iph.frag_off) & 0x2000) != 0;
     let old_sport = udph.src_port;
     let wan_id = if more {
+        if BINDING_GATE.get(0).copied() != Some(BINDING_GATE_OPEN) {
+            return TC_ACT_SHOT;
+        }
         let key = FragKey4 {
             epoch: cfg.frag_epoch,
             src: src_ip,
@@ -1598,8 +1713,11 @@ fn rewrite_frag_v4_egress_first(
                     last_seen: now,
                 };
                 // Concurrent first fragments must use the same published ID.
-                let _ = FRAG_OUT_V4.insert(&key, &value, BPF_NOEXIST);
+                let inserted = FRAG_OUT_V4.insert(&key, &value, BPF_NOEXIST);
                 let Some(ptr) = FRAG_OUT_V4.get_ptr_mut(&key) else {
+                    if inserted.is_err() {
+                        signal_fragment_pressure();
+                    }
                     return TC_ACT_SHOT;
                 };
                 ptr
@@ -1607,6 +1725,9 @@ fn rewrite_frag_v4_egress_first(
         };
         let value = unsafe { *v_ptr };
         if value.ip != cfg.wan_ip4 {
+            if now.saturating_sub(value.last_seen) > FRAG_TIMEOUT_SEC {
+                signal_fragment_pressure();
+            }
             return TC_ACT_SHOT;
         }
         // TTL expires orphan tails, not the ID reused by duplicate first fragments.
@@ -1746,8 +1867,11 @@ pub fn flowcone_frag_v4_egress(ctx: TcContext) -> i32 {
             _pad: 0,
             last_seen: now,
         };
-        let _ = FRAG_OUT_V4.insert(&key, &value, BPF_ANY);
-        return TC_ACT_UNSPEC;
+        return if track_fragment_v4(&FRAG_OUT_V4, &key, &value) {
+            TC_ACT_UNSPEC
+        } else {
+            TC_ACT_SHOT
+        };
     }
     let short_lived = is_short_lived_port(u16::from_be(udph.dst_port));
     if let Some(mapped) = lookup_outbound_v4(cfg, src_ip, src_port, now, short_lived) {

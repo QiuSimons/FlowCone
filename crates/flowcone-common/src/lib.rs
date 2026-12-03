@@ -17,6 +17,42 @@ pub const RESERVED_PORT_BIT: u16 = 1;
 pub const DEFAULT_SHORT_LIVED_TIMEOUT_SEC: u32 = 5;
 
 pub const PER_CPU_PORT_CACHE_CAP: usize = 4;
+pub const ALLOC_RETRY_BACKOFF_NS: u64 = 100_000_000;
+pub const ALLOC_RETRY_EPOCH_V4_INDEX: u32 = 0;
+pub const ALLOC_RETRY_EPOCH_V6_INDEX: u32 = 1;
+
+/// Per-CPU, per-family cooldown after a complete allocator scan found no port.
+/// A changed family epoch invalidates the deadline after pool reclamation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocationBackoff {
+    pub epoch: u64,
+    pub retry_after_ns: u64,
+}
+
+#[cfg(not(target_arch = "bpf"))]
+unsafe impl aya::Pod for AllocationBackoff {}
+
+impl AllocationBackoff {
+    #[inline(always)]
+    pub const fn after_full_scan_failure(epoch: u64, now_ns: u64) -> Self {
+        Self {
+            epoch,
+            retry_after_ns: now_ns.saturating_add(ALLOC_RETRY_BACKOFF_NS),
+        }
+    }
+
+    /// A zero deadline or changed epoch needs no clock read.
+    #[inline(always)]
+    pub const fn needs_time(&self, epoch: u64) -> bool {
+        self.retry_after_ns != 0 && self.epoch == epoch
+    }
+
+    #[inline(always)]
+    pub const fn suppresses(&self, epoch: u64, now_ns: u64) -> bool {
+        self.needs_time(epoch) && now_ns < self.retry_after_ns
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,10 +266,16 @@ pub struct GcRequest {
 unsafe impl aya::Pod for GcRequest {}
 
 pub const GC_KEEP: u32 = 0;
+/// An outbound node was removed without reclaiming an inbound port.
 pub const GC_REMOVED: u32 = 1;
 pub const GC_RETRY: u32 = 2;
+/// Internal collector result after inbound deletion and bitmap release.
+/// The daemon normalizes this to GC_REMOVED for callers while tracking the
+/// reclaimed family separately, so outbound-only cleanup cannot wake allocators.
+pub const GC_PORT_REMOVED: u32 = 3;
 
-/// Only binding creation/rebuild reads this admission gate. Existing flows do not.
+/// Binding creation/rebuild and first-fragment publication read this gate.
+/// Established unfragmented flows and valid fragment tails do not.
 pub const BINDING_GATE_OPEN: u32 = 0;
 pub const BINDING_GATE_CLOSED: u32 = 1;
 /// A targeted retirement hint, including an outbound tombstone with port zero.
@@ -404,6 +446,7 @@ pub fn is_routable_internal_ipv6(addr: &[u8; 16], allow_all_internal: bool) -> b
 
 pub const MAX_BINDINGS: u32 = 65536;
 pub const FRAG_MAP_ENTRIES: u32 = 4096;
+pub const FRAG_TIMEOUT_SEC: u32 = 10;
 pub const SESSION_EVENT_RINGBUF_BYTES: u32 = 524_288;
 pub const PORT_STATE_ENTRIES: u32 = 65536;
 pub const PORT_BITMAP_SLOTS: u32 = 512;
@@ -841,8 +884,81 @@ mod tests {
     }
 
     #[test]
+    fn allocation_backoff_zero_state_needs_no_clock() {
+        let backoff = AllocationBackoff::default();
+        for epoch in [0, 1, u64::MAX] {
+            assert!(!backoff.needs_time(epoch));
+            assert!(!backoff.suppresses(epoch, 0));
+        }
+    }
+
+    #[test]
+    fn allocation_backoff_deadline_and_epoch_invalidation() {
+        let failed_at = 5_000_000_000;
+        let backoff = AllocationBackoff::after_full_scan_failure(7, failed_at);
+        let deadline = failed_at + ALLOC_RETRY_BACKOFF_NS;
+        assert!(backoff.needs_time(7));
+        for now in [failed_at, deadline - 1] {
+            assert!(backoff.suppresses(7, now));
+            assert!(!backoff.needs_time(8));
+            assert!(!backoff.suppresses(8, now));
+        }
+        assert!(!backoff.suppresses(7, deadline));
+        assert!(!backoff.suppresses(7, deadline + 1));
+        // An epoch advanced during a scan also invalidates that scan's failure.
+        let failure_after_reclaim = AllocationBackoff::after_full_scan_failure(7, deadline);
+        assert!(!failure_after_reclaim.suppresses(8, deadline));
+    }
+
+    #[test]
+    fn allocation_backoff_retries_are_bounded_without_epoch_progress() {
+        for failed_at in [0, 1, 9_999_999_999, u64::MAX - 1, u64::MAX] {
+            let backoff = AllocationBackoff::after_full_scan_failure(3, failed_at);
+            assert!(backoff.retry_after_ns >= failed_at);
+            assert!(backoff.retry_after_ns - failed_at <= ALLOC_RETRY_BACKOFF_NS);
+            assert!(!backoff.suppresses(3, backoff.retry_after_ns));
+        }
+
+        let mut backoff = AllocationBackoff::after_full_scan_failure(3, 0);
+        // A burst of suppressed requests must not slide the retry deadline.
+        for now in (0..ALLOC_RETRY_BACKOFF_NS).step_by(1_000_000) {
+            assert!(backoff.suppresses(3, now));
+        }
+        assert!(!backoff.suppresses(3, ALLOC_RETRY_BACKOFF_NS));
+        // Only another complete, failed scan starts the next bounded interval.
+        backoff = AllocationBackoff::after_full_scan_failure(3, ALLOC_RETRY_BACKOFF_NS);
+        assert!(backoff.suppresses(3, 2 * ALLOC_RETRY_BACKOFF_NS - 1));
+        assert!(!backoff.suppresses(3, 2 * ALLOC_RETRY_BACKOFF_NS));
+    }
+
+    #[test]
+    fn allocation_backoff_families_and_cpus_are_isolated() {
+        let v4 = ALLOC_RETRY_EPOCH_V4_INDEX as usize;
+        let v6 = ALLOC_RETRY_EPOCH_V6_INDEX as usize;
+        let mut epochs = [11, 22];
+        let mut cpus = [[AllocationBackoff::default(); 2]; 2];
+        cpus[0][v4] = AllocationBackoff::after_full_scan_failure(epochs[v4], 100);
+        assert!(cpus[0][v4].suppresses(epochs[v4], 101));
+        assert!(!cpus[0][v6].suppresses(epochs[v6], 101));
+        assert!(!cpus[1][v4].suppresses(epochs[v4], 101));
+
+        cpus[0][v6] = AllocationBackoff::after_full_scan_failure(epochs[v6], 100);
+        cpus[1][v4] = AllocationBackoff::after_full_scan_failure(epochs[v4], 100);
+        epochs[v4] += 1;
+        assert!(!cpus[0][v4].suppresses(epochs[v4], 101));
+        assert!(!cpus[1][v4].suppresses(epochs[v4], 101));
+        assert!(cpus[0][v6].suppresses(epochs[v6], 101));
+    }
+
+    #[test]
     fn test_shared_pod_layouts() {
         use core::mem::offset_of;
+        fn assert_pod<T: aya::Pod>() {}
+        assert_pod::<AllocationBackoff>();
+        assert_eq!(size_of::<AllocationBackoff>(), 16);
+        assert_eq!(align_of::<AllocationBackoff>(), 8);
+        assert_eq!(offset_of!(AllocationBackoff, epoch), 0);
+        assert_eq!(offset_of!(AllocationBackoff, retry_after_ns), 8);
         assert_eq!(size_of::<EndpointKey4>(), 8);
         assert_eq!(align_of::<EndpointKey4>(), 4);
         assert_eq!(size_of::<BindingValue4>(), 16);

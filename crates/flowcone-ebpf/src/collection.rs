@@ -4,8 +4,9 @@
 use aya_ebpf::programs::SkBuffContext;
 use flowcone_common::{
     BINDING_GATE_CLOSED, DEFAULT_SHORT_LIVED_TIMEOUT_SEC, EndpointKey4, EndpointKey6, GC_KEEP,
-    GC_REMOVED, GC_RETRY, GcRequest, LEASE_ACTIVE, LEASE_LONG_LIVED, LEASE_PENDING, LEASE_RETIRED,
-    binding_matches_reserved, lease_phase, lease_seen, lease_state, lease_with_phase,
+    GC_PORT_REMOVED, GC_REMOVED, GC_RETRY, GcRequest, LEASE_ACTIVE, LEASE_LONG_LIVED,
+    LEASE_PENDING, LEASE_RETIRED, binding_matches_reserved, lease_phase, lease_seen, lease_state,
+    lease_with_phase,
 };
 
 use crate::engine::{atomic_cmpxchg_u64, port_reserved_state, release_port_v4, release_port_v6};
@@ -129,7 +130,8 @@ macro_rules! family_collector {
             }
             if $ib.remove(&port).is_ok() {
                 $release(port);
-                GC_REMOVED
+                // Only actual inbound/port reclamation invalidates cooldown.
+                GC_PORT_REMOVED
             } else {
                 GC_RETRY
             }
