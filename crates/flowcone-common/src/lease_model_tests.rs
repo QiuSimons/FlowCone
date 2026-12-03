@@ -8,9 +8,9 @@ use super::{
     lease_state, lease_with_phase, pack_lease,
 };
 
-// The in-place-generation counterexample is a stronger, alternative design
-// boundary. Production instead unlinks stale OB nodes permanently, then uses
-// NOEXIST to create a fresh node; it has no generation counter.
+// Production has no generation counter. Retirement is terminal while a node
+// is linked; close -> GP1 -> unlink -> GP2 -> open excludes every old pointer
+// before allocator reuse. RCU alone does not preserve a HASH allocation identity.
 const LEASE_GENERATION_STEP: u32 = 8;
 
 fn schedules(lengths: [usize; 3], mut visit: impl FnMut(&[usize])) -> usize {
@@ -245,7 +245,9 @@ fn collector_must_snapshot_lease_before_the_port_it_validates() {
 }
 
 #[test]
-fn pending_outbound_protects_a_half_published_inbound_entry() {
+fn half_published_inbound_requires_excluding_the_pending_publisher() {
+    // This historical concurrent-collector submodel motivates GP1. Production
+    // now drains all admitted publishers before reclaiming abandoned Pending.
     let mut old_dangling_publications = 0;
     let count = schedules([3, 3, 0], |order| {
         for guard_pending in [false, true] {
@@ -296,11 +298,13 @@ fn pending_outbound_protects_a_half_published_inbound_entry() {
 }
 
 #[test]
-fn only_the_claim_winner_can_delete_before_noexist_reuse() {
+fn claim_excludes_duplicate_key_deletion_when_allocations_are_distinct() {
     let mut old_new_generation_deletes = 0;
     let count = schedules([3, 3, 1], |order| {
         for require_claim in [false, true] {
-            // Node 0 remains addressable after unlink, as under BPF RCU.
+            // This submodel assumes distinct allocations. RCU only preserves
+            // addressability, not this identity assumption; the same-slot
+            // counterexample and gated reuse protocol are tested below.
             let mut nodes = [pack_lease(0, LEASE_ACTIVE); 2];
             let mut table = Some(0);
             let mut snapshots = [None; 2];
@@ -457,7 +461,8 @@ fn generation_wrap_replaces_the_node_instead_of_reviving_its_state() {
         stale_snapshot,
         lease_with_phase(stale_snapshot, LEASE_PENDING)
     ));
-    // Unlink this PENDING node, then NOEXIST-insert a different allocation.
+    // Abstract distinct allocations only. Production additionally closes
+    // admission and drains pointers after unlink before permitting node reuse.
     let new_node = pack_lease(8, LEASE_ACTIVE);
     assert!(!cas(
         &mut old_node,
@@ -466,4 +471,99 @@ fn generation_wrap_replaces_the_node_instead_of_reviving_its_state() {
     ));
     assert_eq!(lease_phase(old_node), LEASE_PENDING);
     assert_eq!(lease_phase(new_node), LEASE_ACTIVE);
+}
+
+#[test]
+fn two_grace_periods_exclude_same_slot_reuse_without_stopping_existing_readers() {
+    // R: lookup, inspect, return. A: gate admission, insert, return.
+    // C: close, GP1 completion, retire+unlink, GP2 completion, open.
+    // A HASH allocator may recycle the exact same slot immediately on insert.
+    let mut missing_gp1_counterexamples = 0;
+    let mut missing_gp2_counterexamples = 0;
+    let mut safe_schedules = 0;
+    schedules([3, 3, 5], |order| {
+        for (gp1, gp2) in [(true, true), (false, true), (true, false)] {
+            let mut pc = [0; 3];
+            let mut closed = false;
+            let mut linked = true;
+            let mut generation = 0;
+            let mut word = pack_lease(0, LEASE_RETIRED);
+            let mut reader_live = false;
+            let mut held_generation = None;
+            let mut allocator_live = false;
+            let mut admitted = false;
+            let mut bad_observation = false;
+            let mut valid = true;
+            for &actor in order {
+                let step = pc[actor];
+                pc[actor] += 1;
+                match (actor, step) {
+                    (0, 0) => {
+                        // Established readers ignore the gate and may begin
+                        // after GP1, immediately before the unlink.
+                        reader_live = true;
+                        held_generation = linked.then_some(generation);
+                    }
+                    (0, 1) => {
+                        bad_observation |= held_generation
+                            .is_some_and(|g| g != generation && lease_phase(word) == LEASE_ACTIVE);
+                    }
+                    (0, 2) => reader_live = false,
+                    (1, 0) => {
+                        admitted = !closed;
+                        allocator_live = admitted;
+                    }
+                    (1, 1) if admitted && !linked => {
+                        // Same address and key, completely different identity.
+                        generation += 1;
+                        linked = true;
+                        word = pack_lease(1, LEASE_ACTIVE);
+                    }
+                    (1, 2) => allocator_live = false,
+                    (2, 0) => closed = true,
+                    (2, 1) => {
+                        // A completed GP drains all pre-existing invocations.
+                        // Discard schedules placing its completion too early.
+                        if gp1 && (allocator_live || reader_live) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    (2, 2) => {
+                        word = lease_with_phase(word, LEASE_RETIRED);
+                        linked = false;
+                    }
+                    (2, 3) => {
+                        if gp2 && (reader_live || allocator_live) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    (2, 4) => closed = false,
+                    _ => {}
+                }
+            }
+            if !valid {
+                continue;
+            }
+            match (gp1, gp2) {
+                (true, true) => {
+                    safe_schedules += 1;
+                    assert!(!bad_observation, "same-slot ABA: {order:?}");
+                }
+                (false, true) => missing_gp1_counterexamples += usize::from(bad_observation),
+                (true, false) => missing_gp2_counterexamples += usize::from(bad_observation),
+                _ => unreachable!(),
+            }
+        }
+    });
+    assert!(safe_schedules > 0);
+    assert!(
+        missing_gp1_counterexamples > 0,
+        "GP2 cannot repair an allocator admitted before close"
+    );
+    assert!(
+        missing_gp2_counterexamples > 0,
+        "GP1 cannot drain a reader starting just before unlink"
+    );
 }

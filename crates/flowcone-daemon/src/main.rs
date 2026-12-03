@@ -3,6 +3,8 @@ compile_error!(
     "FlowCone requires a 64-bit architecture (e.g. x86_64, aarch64, riscv64) for lock-free 64-bit atomic bitmaps shared with eBPF."
 );
 
+#[cfg(test)]
+mod attachment_recovery_tests;
 mod btf;
 mod config;
 mod data_plane;
@@ -15,7 +17,7 @@ mod session;
 use aya::maps::{Array, HashMap, MapData, RingBuf};
 use aya::{Ebpf, EbpfError, EbpfLoader, VerifierLogLevel};
 use config::CliAction;
-use data_plane::DataPlane;
+use data_plane::{AttachmentError, DataPlane};
 use firewall::FirewallManager;
 use flowcone_common::{
     BindingValue4, BindingValue6, EndpointKey4, EndpointKey6, FragKey4, FragKey6, FragValue4,
@@ -156,6 +158,24 @@ fn load_ebpf_object(
     loader.load(EBPF_BYTES)
 }
 
+/// Attachment recovery remains independent of the enabled address families.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachmentHealth {
+    Ready,
+    TailRetry,
+    Unavailable,
+}
+
+impl AttachmentHealth {
+    fn available(self) -> bool {
+        self != Self::Unavailable
+    }
+
+    fn needs_retry(self) -> bool {
+        self != Self::Ready
+    }
+}
+
 /// Applied configuration and interface state.
 struct AppliedState {
     l2_len: u32,
@@ -168,6 +188,43 @@ struct AppliedState {
     liveness: bool,
     ifindex: u32,
     present: bool,
+    attachments: AttachmentHealth,
+}
+
+impl AppliedState {
+    fn liveness_active(&self) -> bool {
+        self.attachments.available() && self.liveness && (self.v4_enabled || self.effective_v6 != 0)
+    }
+
+    /// Returns whether an unavailable pair recovered and needs its config
+    /// republished. Attachment retries are independent of the disabled modes.
+    fn record_attachment_result(
+        &mut self,
+        result: Result<(), AttachmentError>,
+        retry_deadline: &mut Option<Instant>,
+        withdraw_bypass: impl FnOnce(),
+        disable_families: impl FnOnce(),
+    ) -> bool {
+        let was_available = self.attachments.available();
+        match result {
+            Ok(()) => self.attachments = AttachmentHealth::Ready,
+            Err(e) => {
+                eprintln!("flowcone: attachment repair failed: {e}; will retry");
+                *retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                if e.pair_healthy {
+                    self.attachments = AttachmentHealth::TailRetry;
+                } else {
+                    self.attachments = AttachmentHealth::Unavailable;
+                    withdraw_bypass();
+                    disable_families();
+                    self.v4_enabled = false;
+                    self.effective_v6 = 0;
+                    self.liveness = false;
+                }
+            }
+        }
+        !was_available && self.attachments.available()
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -383,6 +440,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         liveness: false,
         ifindex: start_ifindex,
         present: start_ifindex != 0,
+        attachments: AttachmentHealth::Ready,
     };
     let mut frag_epoch: u32 = 0;
     let mut flush_v4 = false;
@@ -401,9 +459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while RUNNING.load(Ordering::SeqCst) {
         let now_instant = Instant::now();
         let time_to_gc = gc_interval.saturating_sub(last_gc_run.elapsed());
-        let liveness_active_cur = config.manage_nft
-            && applied.liveness
-            && (applied.v4_enabled || applied.effective_v6 != 0);
+        let liveness_active_cur = config.manage_nft && applied.liveness_active();
         let active_reserve_interval = if session_mgr.is_idle() && !liveness_active_cur {
             IDLE_RESERVE_SCAN_INTERVAL
         } else {
@@ -575,9 +631,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_gc_run = Instant::now();
         }
 
-        let liveness_active = config.manage_nft
-            && applied.liveness
-            && (applied.v4_enabled || applied.effective_v6 != 0);
+        let liveness_active = config.manage_nft && applied.liveness_active();
         let reserve_interval = if session_mgr.is_idle() && !liveness_active {
             IDLE_RESERVE_SCAN_INTERVAL
         } else {
@@ -612,7 +666,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if needs_probe {
             has_net_event = false;
             let mut config_dirty = resync || retry_due;
-            let mut reattach = false;
+            let mut reattach = retry_due && applied.attachments.needs_retry();
             let mut force_new_attach = false;
             let mut notable = false;
             let mut resolved_ip4 = applied.ip4;
@@ -753,35 +807,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if force_new_attach {
                 rotated_on_probe = true;
-                match data_plane.attach(true, false) {
-                    Ok(()) => {
-                        applied.ifindex = cur_ifindex;
-                        if notable {
-                            println!(
-                                "flowcone: TCX programs re-attached to {} (ifindex {})",
-                                config.iface, cur_ifindex
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "flowcone: warning: re-attach on {} failed: {}; will retry",
-                            config.iface, e
+                let result = data_plane.attach(true, false);
+                if result.is_ok() {
+                    applied.ifindex = cur_ifindex;
+                    if notable {
+                        println!(
+                            "flowcone: TCX programs re-attached to {} (ifindex {})",
+                            config.iface, cur_ifindex
                         );
-                        session_mgr.disable_fail_open();
-                        if config.manage_nft {
-                            firewall_mgr.remove_rules(config.verbose);
-                        }
-                        applied.v4_enabled = false;
-                        applied.effective_v6 = 0;
-                        applied.liveness = false;
-                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                        config_dirty = false;
                     }
                 }
+                config_dirty |= applied.record_attachment_result(
+                    result.map_err(|e| AttachmentError::new(e, false)),
+                    &mut retry_deadline,
+                    || {
+                        if config.manage_nft {
+                            let _ = firewall_mgr.suspend_liveness(true, true);
+                            firewall_mgr.remove_rules(config.verbose);
+                        }
+                    },
+                    || session_mgr.disable_fail_open(),
+                );
             }
 
-            if config_dirty {
+            if reattach && !rotated_on_probe {
+                rotated_on_probe = true;
+                let recovered = applied.record_attachment_result(
+                    data_plane.ensure_last(config.verbose),
+                    &mut retry_deadline,
+                    || {
+                        if config.manage_nft {
+                            let _ = firewall_mgr.suspend_liveness(true, true);
+                            firewall_mgr.remove_rules(config.verbose);
+                        }
+                    },
+                    || session_mgr.disable_fail_open(),
+                );
+                config_dirty |= recovered;
+            }
+
+            // A netlink event or firewall retry must not republish enabled
+            // modes while either dispatcher is still missing.
+            if config_dirty && applied.attachments.available() {
                 let is_v6_masq =
                     if config.enable_v6 && resolved_ip6 != [0u8; 16] && applied.l2_known {
                         firewall::is_ipv6_masq_enabled(&config.iface)
@@ -919,54 +986,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-
-            if reattach && !force_new_attach {
-                rotated_on_probe = true;
-                let attached = match data_plane.ensure_last(config.verbose) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        eprintln!(
-                            "flowcone: TCX tail rotation failed: {}; old links retained",
-                            e
-                        );
-                        false
-                    }
-                };
-                if attached {
-                    applied.ifindex = cur_ifindex;
-                    if config.verbose {
-                        println!(
-                            "flowcone: TCX tail verified on {} (ifindex {})",
-                            config.iface, cur_ifindex
-                        );
-                    }
-                }
-            }
         }
 
         if reattach_due && !rotated_on_probe {
             last_attach_check = Instant::now();
-            match data_plane.ensure_last(config.verbose) {
-                Ok(()) => {
-                    if config.verbose {
-                        println!(
-                            "flowcone: TCX tail verified on {} (ifindex {})",
-                            config.iface, applied.ifindex
-                        );
+            let recovered = applied.record_attachment_result(
+                data_plane.ensure_last(config.verbose),
+                &mut retry_deadline,
+                || {
+                    if config.manage_nft {
+                        let _ = firewall_mgr.suspend_liveness(true, true);
+                        firewall_mgr.remove_rules(config.verbose);
                     }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "flowcone: TCX tail rotation failed: {}; old links retained",
-                        e
-                    );
-                }
+                },
+                || session_mgr.disable_fail_open(),
+            );
+            // A plain netlink probe need not dirty unchanged addresses. Force
+            // config publication after recovery even when both modes are off.
+            if recovered {
+                retry_deadline = Some(Instant::now());
             }
         }
 
         if config.manage_nft
-            && applied.liveness
-            && (applied.v4_enabled || applied.effective_v6 != 0)
+            && applied.liveness_active()
             && (last_liveness_refresh.elapsed() >= LIVENESS_REFRESH_INTERVAL
                 || (reserve_due
                     && last_liveness_refresh.elapsed() + PERIODIC_COALESCE_SLACK

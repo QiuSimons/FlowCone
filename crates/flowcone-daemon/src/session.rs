@@ -5,7 +5,7 @@ use aya::maps::{Array, HashMap, IterableMap, MapData, MapError, RingBuf};
 use flowcone_common::{
     BindingValue4, BindingValue6, EndpointKey4, EndpointKey6, FragKey4, FragKey6, FragValue4,
     FragValue6, GC_KEEP, GC_REMOVED, GcRequest, GlobalConfig, LEASE_ACTIVE, LEASE_LONG_LIVED,
-    LEASE_PHASE_MASK, MAX_BINDINGS, SessionEvent4, SessionEvent6,
+    LEASE_PHASE_MASK, MAX_BINDINGS, SESSION_EVENT_RETIRED, SessionEvent4, SessionEvent6,
 };
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::mm::{MapFlags, ProtFlags};
@@ -574,10 +574,10 @@ fn candidate_deadline<V: ConeBinding>(
     let mut deadline = None;
     match ob_map.get(key, 0) {
         Ok(ob) => {
-            if ob.port_be() == 0 || ob.phase() != LEASE_ACTIVE {
-                return Some(now);
-            }
             if u16::from_be(ob.port_be()) == port {
+                if port == 0 || ob.phase() != LEASE_ACTIVE {
+                    return Some(now.saturating_sub(1));
+                }
                 deadline = Some(
                     ob.last_seen()
                         .saturating_add(item_timeout_for(&ob, timeout)),
@@ -587,10 +587,13 @@ fn candidate_deadline<V: ConeBinding>(
         Err(MapError::KeyNotFound) => {}
         Err(_) => return Some(now),
     }
+    if port == 0 {
+        return deadline;
+    }
     match ib_map.get(&port, 0) {
         Ok(ib) if ib.matches_key(key) => {
             if ib.phase() != LEASE_ACTIVE {
-                return Some(now);
+                return Some(now.saturating_sub(1));
             }
             let inbound = ib
                 .last_seen()
@@ -610,11 +613,6 @@ fn collect_candidate<V: ConeBinding>(
     now: u32,
     timeout: u32,
 ) -> usize {
-    if port == 0 {
-        // A pending OB cannot be unlinked. Publication emits a fresh event; an
-        // overflow of that event requests recovery through GC_FLAGS instead.
-        return 0;
-    }
     if let Some(deadline) = candidate_deadline(state.ob_map, state.ib_map, &key, port, now, timeout)
         && deadline >= now
     {
@@ -623,7 +621,22 @@ fn collect_candidate<V: ConeBinding>(
     }
 
     match state.gc.run(&V::gc_request(&key, port, now, timeout)) {
-        Ok(GC_REMOVED) => 1,
+        Ok(GC_REMOVED) => {
+            // Removing a retired OB may leave a live inbound-only mapping.
+            // Retain its authoritative expiry hint even after partial cleanup.
+            if let Some(deadline) =
+                candidate_deadline(state.ob_map, state.ib_map, &key, port, now, timeout)
+            {
+                schedule_family(
+                    state.heap,
+                    state.lost_notifications,
+                    deadline.max(now),
+                    key,
+                    port,
+                );
+            }
+            1
+        }
         Ok(GC_KEEP) => {
             // A packet can refresh, replace, or publish the binding after the
             // hint lookup. Re-read both keys before choosing its next deadline.
@@ -664,7 +677,10 @@ fn sweep_family<V: ConeBinding>(
             continue;
         };
         let port = u16::from_be(val.port_be());
-        if port != 0 && now.saturating_sub(val.last_seen()) > item_timeout_for(&val, timeout) {
+        if port == 0
+            || val.phase() != LEASE_ACTIVE
+            || now.saturating_sub(val.last_seen()) > item_timeout_for(&val, timeout)
+        {
             expired_buf.push((key, port));
         }
     }
@@ -675,7 +691,9 @@ fn sweep_family<V: ConeBinding>(
         };
         // An orphan can still be a live gaming flow. Its authoritative IB clock
         // gets the full binding timeout, never the former two-second shortcut.
-        if now.saturating_sub(val.last_seen()) > item_timeout_for(&val, timeout) {
+        if val.phase() != LEASE_ACTIVE
+            || now.saturating_sub(val.last_seen()) > item_timeout_for(&val, timeout)
+        {
             expired_buf.push((val.make_key(), port));
         }
     }
@@ -1274,7 +1292,15 @@ impl SessionManager {
                 };
                 if let Some(ev) = ev {
                     drained += 1;
-                    if ev.port != 0 {
+                    if ev.flags & SESSION_EVENT_RETIRED != 0 {
+                        schedule_family(
+                            &mut self.heap4,
+                            &mut self.lost_notifications,
+                            now.saturating_sub(1),
+                            ev.key,
+                            ev.port,
+                        );
+                    } else if ev.port != 0 {
                         let ev_timeout = if ev.is_short_lived() {
                             flowcone_common::DEFAULT_SHORT_LIVED_TIMEOUT_SEC
                         } else {
@@ -1311,7 +1337,15 @@ impl SessionManager {
                 };
                 if let Some(ev) = ev {
                     drained += 1;
-                    if ev.port != 0 {
+                    if ev.flags & SESSION_EVENT_RETIRED != 0 {
+                        schedule_family(
+                            &mut self.heap6,
+                            &mut self.lost_notifications,
+                            now.saturating_sub(1),
+                            ev.key,
+                            ev.port,
+                        );
+                    } else if ev.port != 0 {
                         let ev_timeout = if ev.is_short_lived() {
                             flowcone_common::DEFAULT_SHORT_LIVED_TIMEOUT_SEC
                         } else {
@@ -1404,21 +1438,27 @@ impl SessionManager {
                 continue;
             };
             let port = u16::from_be(val.port_be());
-            if port == 0 {
-                continue;
-            }
-            let mut deadline = val
-                .last_seen()
-                .saturating_add(item_timeout_for(&val, timeout));
-            match ib_map.get(&port, 0) {
-                Ok(iv) if iv.matches_key(&key) => {
-                    deadline = deadline.max(
-                        iv.last_seen()
-                            .saturating_add(item_timeout_for(&iv, timeout)),
-                    );
+            let mut deadline = if port == 0 || val.phase() != LEASE_ACTIVE {
+                0
+            } else {
+                val.last_seen()
+                    .saturating_add(item_timeout_for(&val, timeout))
+            };
+            if deadline != 0 {
+                match ib_map.get(&port, 0) {
+                    Ok(iv) if iv.matches_key(&key) => {
+                        deadline = if iv.phase() != LEASE_ACTIVE {
+                            0
+                        } else {
+                            deadline.max(
+                                iv.last_seen()
+                                    .saturating_add(item_timeout_for(&iv, timeout)),
+                            )
+                        };
+                    }
+                    Ok(_) | Err(MapError::KeyNotFound) => {}
+                    Err(_) => *lost = true,
                 }
-                Ok(_) | Err(MapError::KeyNotFound) => {}
-                Err(_) => *lost = true,
             }
             vec.push(Reverse((deadline, key, port)));
         }
@@ -1436,9 +1476,12 @@ impl SessionManager {
                 Ok(_) | Err(MapError::KeyNotFound) => {}
                 Err(_) => *lost = true,
             }
-            let deadline = val
-                .last_seen()
-                .saturating_add(item_timeout_for(&val, timeout));
+            let deadline = if val.phase() != LEASE_ACTIVE {
+                0
+            } else {
+                val.last_seen()
+                    .saturating_add(item_timeout_for(&val, timeout))
+            };
             vec.push(Reverse((deadline, key, port)));
         }
         *heap = BinaryHeap::from(vec);
@@ -1471,11 +1514,23 @@ impl SessionManager {
 
     pub fn gc_tick(&mut self, now: u32, timeout: u32) -> (usize, usize, bool) {
         self.drain_events(now, timeout);
+        let flag = self.gc_flags.get(&0, 0).unwrap_or(1);
+        let due = self.heap4.peek().is_some_and(|Reverse((d, ..))| *d < now)
+            || self.heap6.peek().is_some_and(|Reverse((d, ..))| *d < now);
+        if !due && flag == 0 && !self.lost_notifications && !self.gc.is_closed() {
+            self.reconcile_port_bitmaps();
+            return (0, 0, false);
+        }
+
+        // Admission is cold-path only. GP1 drains every allocator that saw OPEN;
+        // ordinary established traffic, including due lease refresh, continues.
+        if let Err(e) = self.gc.close_gate().and_then(|()| self.quiescence.wait()) {
+            eprintln!("flowcone: postpone binding collection: {e}");
+            return (0, 0, true);
+        }
         let (mut swept4, mut swept6, has_backlog) = self.expiry_tick(now, timeout);
-        let flag = self.gc_flags.get(&0, 0).unwrap_or(0);
         if flag != 0 || self.lost_notifications {
-            let _ = self.gc_flags.set(0, &0, 0);
-            self.lost_notifications = false;
+            self.lost_notifications = self.gc_flags.set(0, &0, 0).is_err();
             self.heap4.clear();
             self.heap6.clear();
             if self.pool_enable_v4 {
@@ -1509,12 +1564,24 @@ impl SessionManager {
                 self.rebuild_family6();
             }
         }
+        // Every unlink precedes GP2. A failure leaves the gate closed; the
+        // next tick enters recovery even without due hints, preventing either
+        // premature node reuse or permanently stranded admission.
+        if let Err(e) = self.quiescence.wait() {
+            eprintln!("flowcone: binding collection still quarantined: {e}");
+            return (swept4, swept6, true);
+        }
+        if !self.gc.batch_failed()
+            && let Err(e) = self.gc.open_gate()
+        {
+            eprintln!("flowcone: binding admission remains closed: {e}");
+        }
         self.reconcile_port_bitmaps();
-        (swept4, swept6, has_backlog)
+        (swept4, swept6, has_backlog || self.gc.is_closed())
     }
 
     pub fn is_idle(&self) -> bool {
-        self.heap4.is_empty() && self.heap6.is_empty()
+        self.heap4.is_empty() && self.heap6.is_empty() && !self.gc.is_closed()
     }
 
     pub fn disable_fail_open(&mut self) {

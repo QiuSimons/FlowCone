@@ -4,14 +4,21 @@
 //! is sent to a socket, TC hook, or network interface.
 
 use aya::Ebpf;
+use aya::maps::{Array, MapData};
 use aya::programs::{SocketFilter, TestRun, TestRunOptions};
-use flowcone_common::{GC_KEEP, GC_REMOVED, GC_RETRY, GcRequest};
+use flowcone_common::{
+    BINDING_GATE_CLOSED, BINDING_GATE_OPEN, GC_KEEP, GC_REMOVED, GC_RETRY, GcRequest,
+};
+use std::cell::Cell;
 
 const PROGRAM_NAME: &str = "flowcone_gc";
 
 /// An owned handle to the collector, independent of the loaded data-plane object.
 pub struct GcRunner {
     program: SocketFilter,
+    gate: Array<MapData, u32>,
+    closed: bool,
+    batch_failed: Cell<bool>,
 }
 
 impl GcRunner {
@@ -33,10 +40,52 @@ impl GcRunner {
             .map_err(|e| format!("inspect {PROGRAM_NAME}: {e}"))?;
         let program = SocketFilter::from_program_info(info, PROGRAM_NAME.into())
             .map_err(|e| format!("retain {PROGRAM_NAME}: {e}"))?;
-        Ok(Self { program })
+        let gate: Array<MapData, u32> = bpf
+            .take_map("BINDING_GATE")
+            .ok_or("map BINDING_GATE not found")?
+            .try_into()
+            .map_err(|e| format!("open binding admission gate: {e}"))?;
+        let closed = gate
+            .get(&0, 0)
+            .map_err(|e| format!("read binding admission gate: {e}"))?
+            != BINDING_GATE_OPEN;
+        Ok(Self {
+            program,
+            gate,
+            closed,
+            batch_failed: Cell::new(false),
+        })
+    }
+
+    /// Close before GP1. No collector invocation is legal until GP1 succeeds.
+    pub(crate) fn close_gate(&mut self) -> Result<(), String> {
+        self.gate
+            .set(0, &BINDING_GATE_CLOSED, 0)
+            .map_err(|e| format!("close binding admission gate: {e}"))?;
+        self.closed = true;
+        self.batch_failed.set(false);
+        Ok(())
+    }
+
+    /// Open only after the final unlink and a successful GP2.
+    pub(crate) fn open_gate(&mut self) -> Result<(), String> {
+        self.gate
+            .set(0, &BINDING_GATE_OPEN, 0)
+            .map_err(|e| format!("open binding admission gate: {e}"))?;
+        self.closed = false;
+        Ok(())
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn batch_failed(&self) -> bool {
+        self.batch_failed.get()
     }
 
     /// Processes exactly one candidate and returns KEEP, REMOVED, or RETRY.
+    /// The caller owns close -> GP1 -> batch -> GP2 -> open, including retries.
     pub fn run(&self, request: &GcRequest) -> Result<u32, String> {
         // Keep this native-endian UAPI encoding explicit instead of borrowing
         // the struct's object representation through an unsafe byte slice.
@@ -63,10 +112,20 @@ impl GcRunner {
                 repeat: 1,
                 ..Default::default()
             })
-            .map_err(|e| format!("run {PROGRAM_NAME}: {e}"))?;
+            .map_err(|e| {
+                self.batch_failed.set(true);
+                format!("run {PROGRAM_NAME}: {e}")
+            })?;
         match result.return_value {
-            GC_KEEP | GC_REMOVED | GC_RETRY => Ok(result.return_value),
-            other => Err(format!("{PROGRAM_NAME} returned unexpected status {other}")),
+            GC_KEEP | GC_REMOVED => Ok(result.return_value),
+            GC_RETRY => {
+                self.batch_failed.set(true);
+                Ok(GC_RETRY)
+            }
+            other => {
+                self.batch_failed.set(true);
+                Err(format!("{PROGRAM_NAME} returned unexpected status {other}"))
+            }
         }
     }
 }

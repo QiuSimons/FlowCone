@@ -219,6 +219,10 @@ pub static SESSION_EVENTS_V6: RingBuf = RingBuf::with_byte_size(SESSION_EVENT_RI
 #[map]
 pub static GC_FLAGS: Array<u32> = Array::with_max_entries(1, 0);
 
+/// Cold-path allocation admission. Close, drain allocators, unlink, drain readers, open.
+#[map]
+pub static BINDING_GATE: Array<u32> = Array::with_max_entries(1, 0);
+
 /// Reservation epoch state array (`bit 0` = reserved, bits `1..=15` = epoch)
 /// for host UDP ports.
 #[map]

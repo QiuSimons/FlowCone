@@ -8,8 +8,8 @@ use aya::programs::{SchedClassifier, TestRun, TestRunOptions};
 use aya::{Ebpf, Pod};
 use flowcone_common::{
     BINDING_FLAG_SHORT_LIVED, BindingValue4, BindingValue6, EndpointKey4, EndpointKey6, GC_KEEP,
-    GC_REMOVED, GcRequest, GlobalConfig, LEASE_ACTIVE, LEASE_LONG_LIVED, LEASE_PENDING,
-    LEASE_PHASE_MASK, last_seen_refresh_interval_sec, port_to_bitmap_coords,
+    GC_REMOVED, GC_RETRY, GcRequest, GlobalConfig, LEASE_ACTIVE, LEASE_LONG_LIVED, LEASE_PENDING,
+    LEASE_PHASE_MASK, LEASE_RETIRED, last_seen_refresh_interval_sec, port_to_bitmap_coords,
 };
 
 const INTERNAL_PORT: u16 = 45_001;
@@ -121,6 +121,7 @@ fn insert<K: Pod, V: Pod>(bpf: &mut Ebpf, name: &str, key: K, value: V) {
 struct GameGc {
     plane: DataPlane,
     collector: crate::gc::GcRunner,
+    quiescence: crate::quiescence::BpfQuiescence,
     family: Family,
 }
 
@@ -152,6 +153,7 @@ impl GameGc {
         Self {
             plane,
             collector,
+            quiescence: crate::quiescence::BpfQuiescence::new().expect("create GC grace period"),
             family,
         }
     }
@@ -207,12 +209,29 @@ impl GameGc {
         self.set_binding(inbound, value);
     }
 
-    fn collect(&self, now: u32) -> u32 {
+    fn collect(&mut self, now: u32) -> u32 {
+        self.collector
+            .close_gate()
+            .expect("stop binding allocation");
+        self.quiescence.wait().expect("drain admitted allocators");
+        let result = self.collect_raw(now);
+        self.quiescence.wait().expect("drain unlinked-node readers");
+        self.collector
+            .open_gate()
+            .expect("resume binding allocation");
+        result
+    }
+
+    fn collect_raw(&self, now: u32) -> u32 {
+        self.collect_port_raw(now, PUBLIC_PORT)
+    }
+
+    fn collect_port_raw(&self, now: u32, external_port: u16) -> u32 {
         self.collector
             .run(&GcRequest {
                 ip: self.family.internal_ip(),
                 port: INTERNAL_PORT.to_be(),
-                external_port: PUBLIC_PORT,
+                external_port,
                 family: self.family.number(),
                 now,
                 timeout: TIMEOUT,
@@ -231,7 +250,7 @@ impl GameGc {
         map.get(&slot, 0).unwrap() & mask != 0
     }
 
-    fn packet(&self, inbound: bool, remote_port: u16) {
+    fn run_packet(&self, inbound: bool, remote_port: u16) -> (i32, Vec<u8>) {
         let family = self.family;
         let (source, destination, source_port, destination_port) = if inbound {
             (
@@ -263,11 +282,14 @@ impl GameGc {
                 ..Default::default()
             })
             .expect("execute real TC packet path");
-        assert_eq!(
-            result.return_value as i32, -1,
-            "{family:?} TC packet must pass"
-        );
         output.truncate(result.data_size_out as usize);
+        (result.return_value as i32, output)
+    }
+
+    fn packet(&self, inbound: bool, remote_port: u16) {
+        let family = self.family;
+        let (result, output) = self.run_packet(inbound, remote_port);
+        assert_eq!(result, -1, "{family:?} TC packet must pass");
         let (address, udp) = match family {
             Family::V4 => (if inbound { 30..34 } else { 26..30 }, 34),
             Family::V6 => (if inbound { 38..54 } else { 22..38 }, 54),
@@ -361,6 +383,42 @@ fn udp_packet(
     }
     packet.extend_from_slice(&udp);
     packet
+}
+
+// Exercise the real allocation gate, including the ordinary fast path while
+// allocation is closed. An open gate must never permit physical node deletion.
+fn allocation_gate_and_live_packets(test: &mut GameGc) {
+    test.collector.close_gate().unwrap();
+    test.quiescence.wait().unwrap();
+    let family = test.family;
+    let (result, _) = test.run_packet(false, GAME_PORT);
+    assert_eq!(result, 2, "new mapping must retry while closed");
+    assert_eq!(test.binding(false), None);
+    assert_eq!(test.binding(true), None);
+    assert!(!test.occupied());
+    test.quiescence.wait().unwrap();
+    test.collector.open_gate().unwrap();
+    test.packet(false, GAME_PORT);
+
+    let old = crate::get_monotonic_coarse_sec().wrapping_sub(TIMEOUT + 1);
+    test.age(false, old);
+    test.age(true, old);
+    let before = (test.binding(false), test.binding(true));
+    assert_eq!(test.collect_raw(old.wrapping_add(TIMEOUT + 1)), GC_RETRY);
+    assert_eq!((test.binding(false), test.binding(true)), before);
+    assert!(
+        test.occupied(),
+        "open-gate collection cannot release ownership"
+    );
+
+    test.collector.close_gate().unwrap();
+    test.quiescence.wait().unwrap();
+    test.packet(true, GAME_PORT);
+    test.packet(false, GAME_PORT);
+    assert_ne!(test.binding(true).unwrap().seen, old);
+    test.quiescence.wait().unwrap();
+    test.collector.open_gate().unwrap();
+    eprintln!("PASS {family:?}: allocation gate preserves established bidirectional traffic");
 }
 
 fn lazy_refresh_and_old_candidates(test: &mut GameGc) {
@@ -464,35 +522,50 @@ fn expired_cleanup_and_reuse(test: &mut GameGc) {
     );
 }
 
-fn pending_publication_is_not_an_orphan(test: &mut GameGc) {
-    let original_ob = test.binding(false).unwrap();
-    let now = crate::get_monotonic_coarse_sec();
-    let old = now.wrapping_sub(TIMEOUT + 1);
-    test.age(true, old);
-    let inbound = test.binding(true).unwrap();
+fn drained_partial_publications_are_collected(test: &mut GameGc) {
     for (phase, port) in [
         (LEASE_PENDING, PUBLIC_PORT.to_be()),
         (LEASE_PENDING, 0),
         (LEASE_ACTIVE, 0),
+        (LEASE_RETIRED, 0),
     ] {
-        let mut pending = original_ob;
+        let now = crate::get_monotonic_coarse_sec();
+        let old = now.wrapping_sub(TIMEOUT + 1);
+        test.age(true, old);
+        let inbound = test.binding(true).unwrap();
+        let mut pending = test.binding(false).unwrap();
         pending.state = (pending.state & !LEASE_PHASE_MASK) | phase;
         pending.port = port;
         pending.seen = old;
         test.set_binding(false, pending);
-        assert_eq!(
-            test.collect(now),
-            GC_KEEP,
-            "partial OB publication protects its IB"
-        );
+        let external_port = if port == 0 { 0 } else { PUBLIC_PORT };
+        assert_eq!(test.collect_port_raw(now, external_port), GC_RETRY);
         assert_eq!(test.binding(false), Some(pending));
         assert_eq!(test.binding(true), Some(inbound));
         assert!(test.occupied());
+
+        test.collector.close_gate().unwrap();
+        test.quiescence.wait().unwrap();
+        // No creator remains after GP1, so a half-published OB is now an orphan.
+        assert_eq!(test.collect_port_raw(now, external_port), GC_REMOVED);
+        assert_eq!(test.binding(false), None);
+        if port == 0 {
+            assert_eq!(
+                test.binding(true),
+                Some(inbound),
+                "port-zero request cannot unlink IB"
+            );
+            assert!(test.occupied());
+            assert_eq!(test.collect_raw(now), GC_REMOVED);
+        }
+        assert_eq!(test.binding(true), None);
+        assert!(!test.occupied());
+        test.quiescence.wait().unwrap();
+        test.collector.open_gate().unwrap();
+        test.packet(false, GAME_PORT);
     }
-    test.set_binding(false, original_ob);
-    test.age(true, now);
     eprintln!(
-        "PASS {:?}: Pending and zero-port publication barriers",
+        "PASS {:?}: drained Pending/zero-port tombstones are reclaimed",
         test.family
     );
 }
@@ -542,6 +615,53 @@ fn promotion_without_clock_change_blocks_short_expiry(test: &mut GameGc) {
     );
 }
 
+fn retired_nodes_wait_for_controlled_unlink(test: &mut GameGc) {
+    let reserved_name = format!("RESERVED_V{}", test.family.number());
+    // A changed reservation epoch invalidates the old binding without blocking
+    // this public port forever. This exercises a packet-side retirement.
+    {
+        let mut reserved =
+            Array::<_, u16>::try_from(test.plane.bpf.map_mut(&reserved_name).unwrap()).unwrap();
+        reserved.set(u32::from(PUBLIC_PORT), &2, 0).unwrap();
+    }
+    let (action, output) = test.run_packet(true, GAME_PORT);
+    assert_eq!(action, -1);
+    let address = match test.family {
+        Family::V4 => 30..34,
+        Family::V6 => 38..54,
+    };
+    assert_eq!(
+        &output[address.clone()],
+        &test.family.public_ip()[..address.len()]
+    );
+    let retired = test
+        .binding(true)
+        .expect("packet retirement must retain the node");
+    assert_eq!(retired.state & LEASE_PHASE_MASK, LEASE_RETIRED);
+    assert!(
+        test.occupied(),
+        "retired node must retain its port until controlled unlink"
+    );
+    {
+        let mut reserved =
+            Array::<_, u16>::try_from(test.plane.bpf.map_mut(&reserved_name).unwrap()).unwrap();
+        reserved.set(u32::from(PUBLIC_PORT), &0, 0).unwrap();
+    }
+    let now = crate::get_monotonic_coarse_sec();
+    assert_eq!(test.collect_raw(now), GC_RETRY);
+    assert_eq!(test.binding(true), Some(retired));
+    assert_eq!(test.collect(now), GC_REMOVED);
+    assert_eq!(test.binding(true), None);
+    assert_eq!(test.binding(false), None);
+    assert!(!test.occupied());
+    test.packet(false, GAME_PORT);
+    test.packet(true, GAME_PORT);
+    eprintln!(
+        "PASS {:?}: packet-side retirement waits for controlled unlink and reuse",
+        test.family
+    );
+}
+
 #[test]
 #[ignore = "requires root, disposable network namespace and rebuilt embedded BPF"]
 fn embedded_bpf_game_udp_gc_regressions() {
@@ -549,10 +669,12 @@ fn embedded_bpf_game_udp_gc_regressions() {
     // namespace also isolates the allocator local-UDP-socket exclusion checks.
     for family in [Family::V4, Family::V6] {
         let mut test = GameGc::new(family);
+        allocation_gate_and_live_packets(&mut test);
         lazy_refresh_and_old_candidates(&mut test);
         inbound_only_past_original_deadline(&mut test);
         expired_cleanup_and_reuse(&mut test);
-        pending_publication_is_not_an_orphan(&mut test);
+        drained_partial_publications_are_collected(&mut test);
         promotion_without_clock_change_blocks_short_expiry(&mut test);
+        retired_nodes_wait_for_controlled_unlink(&mut test);
     }
 }

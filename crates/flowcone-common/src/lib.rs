@@ -233,6 +233,12 @@ pub const GC_KEEP: u32 = 0;
 pub const GC_REMOVED: u32 = 1;
 pub const GC_RETRY: u32 = 2;
 
+/// Only binding creation/rebuild reads this admission gate. Existing flows do not.
+pub const BINDING_GATE_OPEN: u32 = 0;
+pub const BINDING_GATE_CLOSED: u32 = 1;
+/// A targeted retirement hint, including an outbound tombstone with port zero.
+pub const SESSION_EVENT_RETIRED: u16 = 0x4000;
+
 #[cfg(not(target_arch = "bpf"))]
 unsafe impl aya::Pod for BindingValue6 {}
 
