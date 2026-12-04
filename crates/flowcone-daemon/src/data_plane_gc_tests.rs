@@ -10,12 +10,13 @@ use flowcone_common::{
     ALLOC_RETRY_BACKOFF_NS, ALLOC_RETRY_EPOCH_V4_INDEX, ALLOC_RETRY_EPOCH_V6_INDEX, ARENA_ACTIVE,
     ARENA_FREE, ARENA_INITIALIZING, ARENA_RETIRED, AllocationBackoff, BINDING_FLAG_SHORT_LIVED,
     EndpointKey4, EndpointKey6, FRAG_MAP_ENTRIES, FragArena4, FragArena6, FragKey4, FragKey6,
-    GC_FAMILY_FRAG_OUT4, GC_FAMILY_FRAG_OUT6, GC_KEEP, GC_OP_RECOVER, GC_OP_RELEASE, GC_OP_RETIRE,
-    GC_REMOVED, GC_RETIRED, GcRequest, GlobalConfig, LEASE_ACTIVE, LEASE_LONG_LIVED, LEASE_PENDING,
-    LEASE_PHASE_MASK, LEASE_PUBLISH_DONE, LEASE_RETIRED, PortArena4, PortArena6, arena_generation,
-    arena_header, arena_phase, arena_reserved, arena_token, arena_token_generation,
-    arena_token_index, arena_token_with_phase, last_seen_refresh_interval_sec, lease_seen,
-    pack_lease, port_to_bitmap_coords,
+    GC_BATCH_CAPACITY, GC_FAMILY_FRAG_OUT4, GC_FAMILY_FRAG_OUT6, GC_KEEP, GC_OP_BATCH,
+    GC_OP_RECOVER, GC_OP_RELEASE, GC_OP_RETIRE, GC_REMOVED, GC_RETIRED, GC_RETRY, GcBatchPage,
+    GcRequest, GlobalConfig, LEASE_ACTIVE, LEASE_LONG_LIVED, LEASE_PENDING, LEASE_PHASE_MASK,
+    LEASE_PUBLISH_DONE, LEASE_RETIRED, PortArena4, PortArena6, arena_generation, arena_header,
+    arena_phase, arena_reserved, arena_token, arena_token_generation, arena_token_index,
+    arena_token_with_phase, last_seen_refresh_interval_sec, lease_seen, pack_lease,
+    port_to_bitmap_coords,
 };
 use std::os::fd::AsFd;
 
@@ -117,20 +118,40 @@ struct GameGc {
     plane: DataPlane,
     collector: crate::gc::GcRunner,
     allocator_epoch: Array<MapData, u64>,
+    batch_page: Array<MapData, GcBatchPage>,
     quiescence: crate::quiescence::BpfQuiescence,
     family: Family,
 }
 impl GameGc {
     fn new(family: Family) -> Self {
-        let mut bpf = crate::load_ebpf_object(None, true, true, aya::VerifierLogLevel::STATS)
-            .expect("load embedded arena BPF");
-        let Map::Array(data) = bpf.map("ALLOC_RETRY_EPOCH").unwrap() else {
+        Self::new_with_read_mode(family, crate::selected_arena_read_mode())
+    }
+    fn new_with_read_mode(family: Family, mode: u32) -> Self {
+        let plane = crate::load_data_plane_with_read_mode("lo", mode, |mode| {
+            Ok(crate::load_ebpf_object_with_read_mode(
+                None,
+                true,
+                true,
+                aya::VerifierLogLevel::STATS,
+                mode,
+            )?)
+        })
+        .expect("load embedded arena BPF and validated TC programs");
+        Self::from_plane(family, plane)
+    }
+
+    fn from_plane(family: Family, mut plane: DataPlane) -> Self {
+        let Map::Array(data) = plane.bpf.map("ALLOC_RETRY_EPOCH").unwrap() else {
             panic!("epoch Array")
         };
         let fd = data.fd().as_fd().try_clone_to_owned().unwrap();
         let allocator_epoch = Array::try_from(Map::Array(MapData::from_fd(fd).unwrap())).unwrap();
-        let collector = crate::gc::GcRunner::new(&mut bpf).expect("load arena collector");
-        let mut plane = DataPlane::load(bpf, "lo").expect("load real dispatchers and tail calls");
+        let Map::Array(batch) = plane.bpf.map("GC_BATCH").unwrap() else {
+            panic!("collector batch Array")
+        };
+        let fd = batch.fd().as_fd().try_clone_to_owned().unwrap();
+        let batch_page = Array::try_from(Map::Array(MapData::from_fd(fd).unwrap())).unwrap();
+        let collector = crate::gc::GcRunner::new(&mut plane.bpf).expect("load arena collector");
         let public4 = Family::V4.public_ip();
         let config = GlobalConfig {
             wan_ip4: u32::from_ne_bytes(public4[..4].try_into().unwrap()),
@@ -152,6 +173,7 @@ impl GameGc {
             plane,
             collector,
             allocator_epoch,
+            batch_page,
             quiescence: crate::quiescence::BpfQuiescence::new().unwrap(),
             family,
         }
@@ -1586,12 +1608,154 @@ fn long_ipv6_extension_offsets() {
     );
 }
 
+fn checksum_translation_edges(test: &GameGc) {
+    for inbound in [false, true] {
+        let original = test.packet_input(inbound, GAME_PORT);
+        let udp = if matches!(test.family, Family::V4) {
+            34
+        } else {
+            54
+        };
+        if matches!(test.family, Family::V4) {
+            let mut zero = original.clone();
+            zero[udp + 6..udp + 8].fill(0);
+            let (action, output) = test.run_input(inbound, &zero);
+            assert_eq!(action, -1);
+            assert_eq!(&output[udp + 6..udp + 8], &[0, 0]);
+            assert_eq!(checksum(&output[14..34]), u16::MAX);
+        }
+        let mut input = original.clone();
+        let mut translated = original;
+        let (address, port, ip) = match test.family {
+            Family::V4 => (
+                if inbound { 30..34 } else { 26..30 },
+                if inbound { 36 } else { 34 },
+                if inbound {
+                    test.family.internal_ip()
+                } else {
+                    test.family.public_ip()
+                },
+            ),
+            Family::V6 => (
+                if inbound { 38..54 } else { 22..38 },
+                if inbound { 56 } else { 54 },
+                if inbound {
+                    test.family.internal_ip()
+                } else {
+                    test.family.public_ip()
+                },
+            ),
+        };
+        translated[address.clone()].copy_from_slice(&ip[..address.len()]);
+        translated[port..port + 2]
+            .copy_from_slice(&if inbound { INTERNAL_PORT } else { PUBLIC_PORT }.to_be_bytes());
+        translated[udp + 6..udp + 8].fill(0);
+        let pseudo = |packet: &[u8]| {
+            let mut bytes = if udp == 34 {
+                packet[26..34].to_vec()
+            } else {
+                packet[22..54].to_vec()
+            };
+            if udp == 34 {
+                bytes.extend_from_slice(&[0, 17, 0, 32]);
+            } else {
+                bytes.extend_from_slice(&[0, 0, 0, 32, 0, 0, 0, 17]);
+            }
+            bytes.extend_from_slice(&packet[udp..]);
+            bytes
+        };
+        let word = (0..=u16::MAX)
+            .find(|word| {
+                translated[udp + 8..udp + 10].copy_from_slice(&word.to_be_bytes());
+                checksum(&pseudo(&translated)) == u16::MAX
+            })
+            .unwrap();
+        input[udp + 8..udp + 10].copy_from_slice(&word.to_be_bytes());
+        input[udp + 6..udp + 8].fill(0);
+        let before = checksum(&pseudo(&input));
+        input[udp + 6..udp + 8].copy_from_slice(&before.to_be_bytes());
+        let (action, output) = test.run_input(inbound, &input);
+        assert_eq!(action, -1);
+        assert_eq!(
+            &output[udp + 6..udp + 8],
+            &u16::MAX.to_be_bytes(),
+            "computed UDP zero must be mangled"
+        );
+        assert_eq!(checksum(&pseudo(&output)), u16::MAX);
+    }
+}
+
+#[test]
+#[ignore = "requires isolated checksum veth pair and FLOWCONE_TEST_CSUM_TX/RX"]
+fn udp_socket_checksum_roundtrip() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    use std::os::fd::AsRawFd;
+    fn bind_device(socket: &UdpSocket, device: &str) {
+        const SOL_SOCKET: usize = 1;
+        const SO_BINDTODEVICE: usize = 25;
+        let name = std::ffi::CString::new(device).unwrap();
+        // SAFETY: the socket and terminated device name remain valid through setsockopt.
+        unsafe {
+            syscalls::syscall5(
+                syscalls::Sysno::setsockopt,
+                socket.as_raw_fd() as usize,
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                name.as_ptr() as usize,
+                name.as_bytes_with_nul().len(),
+            )
+        }
+        .unwrap();
+    }
+    let tx = std::env::var("FLOWCONE_TEST_CSUM_TX").unwrap();
+    let rx = std::env::var("FLOWCONE_TEST_CSUM_RX").unwrap();
+    for family in [Family::V4, Family::V6] {
+        let address = |ip: [u8; 16], port| {
+            SocketAddr::new(
+                match family {
+                    Family::V4 => IpAddr::V4(Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3])),
+                    Family::V6 => IpAddr::V6(Ipv6Addr::from(ip)),
+                },
+                port,
+            )
+        };
+        let mut test = GameGc::new(family);
+        test.plane.iface = tx.clone();
+        test.plane.attach(false, false).unwrap();
+        let server = UdpSocket::bind(address(family.remote_ip(), GAME_PORT)).unwrap();
+        let client = UdpSocket::bind(address(family.internal_ip(), INTERNAL_PORT)).unwrap();
+        bind_device(&server, &rx);
+        bind_device(&client, &tx);
+        for socket in [&server, &client] {
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+        }
+        let payload = b"flowcone checksum socket roundtrip";
+        client
+            .send_to(payload, address(family.remote_ip(), GAME_PORT))
+            .unwrap();
+        let mut received = [0; 128];
+        let (length, source) = server.recv_from(&mut received).unwrap();
+        assert_eq!(source, address(family.public_ip(), PUBLIC_PORT));
+        assert_eq!(&received[..length], payload);
+        server.send_to(&received[..length], source).unwrap();
+        let (length, source) = client.recv_from(&mut received).unwrap();
+        assert_eq!(source, address(family.remote_ip(), GAME_PORT));
+        assert_eq!(&received[..length], payload);
+        eprintln!(
+            "PASS {family:?}: device-bound UDP sockets receive translated checksums in both directions"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires root, disposable network namespace and rebuilt embedded BPF"]
 fn embedded_bpf_game_udp_gc_regressions() {
     for family in [Family::V4, Family::V6] {
         let mut test = GameGc::new(family);
         canonical_refresh_and_candidates(&mut test);
+        checksum_translation_edges(&test);
         icmp_quote_translation(&test);
         expiry_reuse_and_stale_release(&mut test);
         publication_recovery(&mut test);
@@ -1604,12 +1768,538 @@ fn embedded_bpf_game_udp_gc_regressions() {
     }
 }
 
+// No program runs while these fixtures are written. Callers drain readers before
+// replacing a slot identity; bitmap bits remain only allocation hints.
+fn seed_collector_slot(
+    test: &mut GameGc,
+    public: u16,
+    internal: u16,
+    generation: u64,
+    seen: u32,
+    phase: u64,
+) -> GcRequest {
+    let name = test.arena_name();
+    let header = arena_header(generation, phase, 0);
+    let token = arena_token(public, generation, ARENA_ACTIVE);
+    macro_rules! seed {
+        ($ty:ty) => {{
+            let mut slot: $ty = array_get(&test.plane.bpf, &name, u32::from(PUBLIC_PORT));
+            slot.header = header;
+            slot.binding.port = internal.to_be();
+            slot.binding.meta = 0;
+            slot.binding.last_seen = seen;
+            slot.binding.lease_state = if phase == ARENA_INITIALIZING {
+                LEASE_PENDING | LEASE_LONG_LIVED
+            } else {
+                LEASE_ACTIVE | LEASE_LONG_LIVED | LEASE_PUBLISH_DONE
+            };
+            array_set(&mut test.plane.bpf, &name, u32::from(public), slot);
+        }};
+    }
+    match test.family {
+        Family::V4 => seed!(PortArena4),
+        Family::V6 => seed!(PortArena6),
+    }
+    test.put_token(internal, token);
+    let (even, word, mask) = port_to_bitmap_coords(public);
+    let bitmap = format!(
+        "BITMAP_{}_V{}",
+        if even { "EVEN" } else { "ODD" },
+        test.family.number()
+    );
+    let value = array_get::<u64>(&test.plane.bpf, &bitmap, word) | mask;
+    array_set(&mut test.plane.bpf, &bitmap, word, value);
+    test.request(public, token, GC_OP_RETIRE, seen)
+}
+
+#[test]
+#[ignore = "requires root, disposable netns and rebuilt embedded BPF"]
+fn embedded_bpf_gc_batch_regressions() {
+    for family in [Family::V4, Family::V6] {
+        let mut test = GameGc::new(family);
+        test.packet(false, GAME_PORT);
+        test.config_range(PUBLIC_PORT + 8);
+        test.quiescence.wait().unwrap();
+        let now = crate::get_monotonic_coarse_sec();
+        let old = now.wrapping_sub(TIMEOUT + 1);
+        let mut expired =
+            seed_collector_slot(&mut test, PUBLIC_PORT, INTERNAL_PORT, 1, old, ARENA_ACTIVE);
+        expired.now = now;
+        let fresh = seed_collector_slot(
+            &mut test,
+            PUBLIC_PORT + 1,
+            INTERNAL_PORT + 1,
+            1,
+            now,
+            ARENA_ACTIVE,
+        );
+        let initializing = seed_collector_slot(
+            &mut test,
+            PUBLIC_PORT + 2,
+            INTERNAL_PORT + 2,
+            1,
+            old,
+            ARENA_INITIALIZING,
+        );
+        let mut expired_last = seed_collector_slot(
+            &mut test,
+            PUBLIC_PORT + 3,
+            INTERNAL_PORT + 3,
+            1,
+            old,
+            ARENA_ACTIVE,
+        );
+        expired_last.now = now;
+        let mut wrong_generation = fresh;
+        wrong_generation.token = arena_token(PUBLIC_PORT + 1, 2, ARENA_ACTIVE);
+        let mut unsupported = fresh;
+        unsupported.family = u32::MAX;
+        assert!(test.collector.run_batch(&[]).is_err());
+        assert!(
+            test.collector
+                .run_batch(&vec![fresh; GC_BATCH_CAPACITY + 1])
+                .is_err()
+        );
+
+        let mut requests = vec![fresh; GC_BATCH_CAPACITY];
+        requests[0] = expired;
+        requests[1] = unsupported;
+        requests[2] = wrong_generation;
+        requests[3] = initializing;
+        requests[GC_BATCH_CAPACITY - 1] = expired_last;
+        let results = test.collector.run_batch(&requests).unwrap();
+        let mut expected = vec![GC_KEEP; GC_BATCH_CAPACITY];
+        expected[0] = GC_RETIRED;
+        expected[1] = GC_RETRY;
+        expected[GC_BATCH_CAPACITY - 1] = GC_RETIRED;
+        assert_eq!(results, expected, "one RETRY cannot stop later batch items");
+        assert!(test.occupied(PUBLIC_PORT));
+        assert!(test.occupied(PUBLIC_PORT + 3));
+        assert_eq!(
+            arena_phase(test.snapshot(PUBLIC_PORT + 2).header),
+            ARENA_INITIALIZING
+        );
+        let surviving = udp_packet(
+            family,
+            family.internal_ip(),
+            family.remote_ip(),
+            INTERNAL_PORT + 1,
+            GAME_PORT,
+        );
+        test.packet_endpoint(false, &surviving, INTERNAL_PORT + 1, PUBLIC_PORT + 1);
+        let new_internal = INTERNAL_PORT + 5;
+        let new_input = udp_packet(
+            family,
+            family.internal_ip(),
+            family.remote_ip(),
+            new_internal,
+            GAME_PORT,
+        );
+        let (action, _) = test.run_input(false, &new_input);
+        assert_eq!(
+            action, -1,
+            "new mapping remains available before retirement GP"
+        );
+        let new_public = arena_token_index(test.token(new_internal).unwrap());
+        assert_ne!(new_public, PUBLIC_PORT);
+        assert_ne!(new_public, PUBLIC_PORT + 3);
+
+        test.quiescence.wait().unwrap();
+        let releases: Vec<_> = [expired, expired_last]
+            .into_iter()
+            .map(|mut request| {
+                request.operation = GC_OP_RELEASE;
+                request.token = arena_token_with_phase(request.token, ARENA_RETIRED);
+                request
+            })
+            .collect();
+        test.collector.take_reclaimed_families();
+        assert_eq!(
+            test.collector.run_batch(&releases).unwrap(),
+            [GC_REMOVED, GC_REMOVED]
+        );
+        assert_eq!(
+            test.collector.take_reclaimed_families(),
+            1 << (family.number() == 6) as u8
+        );
+        assert!(!test.occupied(PUBLIC_PORT));
+        assert!(!test.occupied(PUBLIC_PORT + 3));
+        test.packet_endpoint(false, &surviving, INTERNAL_PORT + 1, PUBLIC_PORT + 1);
+        test.packet_endpoint(false, &new_input, new_internal, new_public);
+
+        let mut next =
+            seed_collector_slot(&mut test, PUBLIC_PORT, INTERNAL_PORT, 2, old, ARENA_ACTIVE);
+        next.now = now;
+        assert_eq!(test.collector.run_batch(&[next]).unwrap(), [GC_RETIRED]);
+        let retired_new = test.snapshot(PUBLIC_PORT);
+        assert_eq!(
+            test.collector.run_batch(&releases).unwrap(),
+            [GC_KEEP, GC_KEEP]
+        );
+        assert_eq!(test.snapshot(PUBLIC_PORT), retired_new);
+        assert!(
+            test.occupied(PUBLIC_PORT),
+            "old release cannot free the retired successor"
+        );
+        test.quiescence.wait().unwrap();
+        next.operation = GC_OP_RELEASE;
+        assert_eq!(test.collector.run_batch(&[next]).unwrap(), [GC_REMOVED]);
+
+        let marker = GcRequest {
+            family: 0,
+            operation: GC_OP_BATCH,
+            ..Default::default()
+        };
+        for count in [0, GC_BATCH_CAPACITY as u32 + 1] {
+            let page = GcBatchPage {
+                count,
+                ..Default::default()
+            };
+            test.batch_page.set(0, &page, 0).unwrap();
+            assert_eq!(test.run_request(&marker), GC_RETRY);
+            let page = test.batch_page.get(&0, 0).unwrap();
+            assert!(page.results.iter().all(|&status| status == GC_RETRY));
+        }
+        eprintln!(
+            "PASS {family:?}: mixed batch progress, exact-generation release and batch boundaries"
+        );
+    }
+}
+
+fn allocator_range(test: &mut GameGc, min: u16, max: u16) {
+    for index in [0, 1] {
+        let mut config: GlobalConfig = array_get(&test.plane.bpf, "CONFIG", index);
+        match test.family {
+            Family::V4 => {
+                config.min_port4 = min;
+                config.max_port4 = max;
+            }
+            Family::V6 => {
+                config.min_port6 = min;
+                config.max_port6 = max;
+            }
+        }
+        array_set(&mut test.plane.bpf, "CONFIG", index, config);
+    }
+    let family = if test.family.number() == 4 {
+        ALLOC_RETRY_EPOCH_V4_INDEX
+    } else {
+        ALLOC_RETRY_EPOCH_V6_INDEX
+    };
+    let epoch = test.allocator_epoch.get(&family, 0).unwrap();
+    test.allocator_epoch
+        .set(family, &epoch.wrapping_add(1), 0)
+        .unwrap();
+}
+
+fn allocator_bit(test: &mut GameGc, port: u16, occupied: bool) {
+    let (even, word, mask) = port_to_bitmap_coords(port);
+    let name = format!(
+        "BITMAP_{}_V{}",
+        if even { "EVEN" } else { "ODD" },
+        test.family.number()
+    );
+    let previous: u64 = array_get(&test.plane.bpf, &name, word);
+    array_set(
+        &mut test.plane.bpf,
+        &name,
+        word,
+        if occupied {
+            previous | mask
+        } else {
+            previous & !mask
+        },
+    );
+}
+
+fn allocator_free_fixture(test: &mut GameGc, port: u16) {
+    let mut slot = test.snapshot(port);
+    slot.header = arena_header(arena_generation(slot.header), ARENA_FREE, 0);
+    test.set_snapshot(port, slot);
+    allocator_bit(test, port, false);
+}
+
+#[test]
+#[ignore = "requires root, disposable netns and rebuilt embedded BPF"]
+fn near_full_allocator_regressions() {
+    for family in [Family::V4, Family::V6] {
+        for partial in [false, true] {
+            let mut test = GameGc::new(family);
+            test.packet(false, GAME_PORT);
+            let now = crate::get_monotonic_coarse_sec();
+            for offset in 0..512u16 {
+                let internal = if offset == 0 {
+                    INTERNAL_PORT
+                } else {
+                    46_000 + offset
+                };
+                seed_collector_slot(
+                    &mut test,
+                    PUBLIC_PORT + offset,
+                    internal,
+                    1,
+                    now,
+                    ARENA_ACTIVE,
+                );
+            }
+            let min = PUBLIC_PORT + u16::from(partial);
+            let max = PUBLIC_PORT + 511 - u16::from(partial);
+            allocator_range(&mut test, min, max);
+            test.quiescence.wait().unwrap();
+            let free = max;
+            test.remove_token_fixture(46_000 + (free - PUBLIC_PORT));
+            allocator_free_fixture(&mut test, free);
+            if partial {
+                allocator_free_fixture(&mut test, PUBLIC_PORT);
+                allocator_free_fixture(&mut test, PUBLIC_PORT + 511);
+            }
+            // False-zero hints cannot grant ownership of occupied candidates.
+            allocator_bit(&mut test, INTERNAL_PORT + 1, false);
+            allocator_bit(&mut test, INTERNAL_PORT + 3, false);
+            let owners: Vec<_> = (min..=max).map(|p| (p, test.snapshot(p))).collect();
+            let input = udp_packet(
+                family,
+                family.internal_ip(),
+                family.remote_ip(),
+                INTERNAL_PORT + 1,
+                GAME_PORT,
+            );
+            test.packet_endpoint(false, &input, INTERNAL_PORT + 1, free);
+            assert_eq!(
+                arena_token_index(test.token(INTERNAL_PORT + 1).unwrap()),
+                free
+            );
+            for (port, owner) in owners {
+                if port != free {
+                    assert_eq!(test.snapshot(port), owner, "occupied slot {port} changed");
+                }
+            }
+            let input = udp_packet(
+                family,
+                family.internal_ip(),
+                family.remote_ip(),
+                INTERNAL_PORT + 2,
+                GAME_PORT,
+            );
+            assert_eq!(
+                test.run_input(false, &input).0,
+                2,
+                "full range rejects creation"
+            );
+            assert_eq!(test.token(INTERNAL_PORT + 2), None);
+            let name = format!("ALLOC_BACKOFF_V{}", family.number());
+            let states =
+                PerCpuArray::<_, AllocationBackoff>::try_from(test.plane.bpf.map(&name).unwrap())
+                    .unwrap()
+                    .get(&0, 0)
+                    .unwrap();
+            assert!(
+                states.iter().any(|s| s.retry_after_ns != 0),
+                "completed empty scan must record backoff"
+            );
+            if !partial {
+                test.packet(false, GAME_PORT);
+                test.packet(true, GAME_PORT);
+            }
+            let established = udp_packet(
+                family,
+                family.internal_ip(),
+                family.remote_ip(),
+                INTERNAL_PORT + 1,
+                GAME_PORT,
+            );
+            test.packet_endpoint(false, &established, INTERNAL_PORT + 1, free);
+            assert!(free >= min && free <= max);
+            eprintln!(
+                "PASS {family:?}: near-full allocation, false hints, partial={partial}, free_port={free}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires root, disposable netns and FLOWCONE_ALLOC_BENCH_BPF"]
+fn allocation_kernel_cost_benchmark() {
+    let path = std::env::var("FLOWCONE_ALLOC_BENCH_BPF").expect("set allocator benchmark ELF");
+    let bytes = std::fs::read(&path).unwrap();
+    for family in [Family::V4, Family::V6] {
+        let mode = crate::selected_arena_read_mode();
+        let plane = crate::load_data_plane_with_read_mode("lo", mode, |mode| {
+            Ok(aya::EbpfLoader::new()
+                .override_global("ARENA_READ_MODE", &mode, true)
+                .verifier_log_level(aya::VerifierLogLevel::STATS)
+                .load(&bytes)?)
+        })
+        .unwrap();
+        let mut test = GameGc::from_plane(family, plane);
+        test.packet(false, GAME_PORT);
+        allocator_range(&mut test, 1024, u16::MAX);
+        let template = test.snapshot(PUBLIC_PORT);
+        // No attached program accesses the canonical fixtures during setup.
+        test.quiescence.wait().unwrap();
+        for port in 1024..=u16::MAX {
+            test.set_snapshot(port, template);
+        }
+        for parity in ["EVEN", "ODD"] {
+            let name = format!("BITMAP_{parity}_V{}", family.number());
+            for word in 0..512 {
+                array_set(&mut test.plane.bpf, &name, word, u64::MAX);
+            }
+        }
+        let free: u16 = 65_533;
+        allocator_free_fixture(&mut test, free);
+        let program: &SchedClassifier = test
+            .plane
+            .bpf
+            .program("flowcone_tcx_egress_a")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let info = program.info().unwrap();
+        let program = SchedClassifier::from_program_info(info, "allocator_cost".into()).unwrap();
+        let mut samples = Vec::new();
+        for sample in 0..32u16 {
+            let internal = 44_000 + sample;
+            let input = udp_packet(
+                family,
+                family.internal_ip(),
+                family.remote_ip(),
+                internal,
+                GAME_PORT,
+            );
+            let mut output = vec![0; input.len() + 64];
+            let result = program
+                .test_run(TestRunOptions {
+                    data_in: Some(&input),
+                    data_out: Some(&mut output),
+                    repeat: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(result.return_value as i32, -1);
+            let udp = if family.number() == 4 { 34 } else { 54 };
+            assert_eq!(&output[udp..udp + 2], &free.to_be_bytes());
+            assert_eq!(arena_token_index(test.token(internal).unwrap()), free);
+            samples.push(result.duration.as_nanos());
+            let now = crate::get_monotonic_coarse_sec();
+            test.age(free, now.wrapping_sub(TIMEOUT + 1));
+            assert_eq!(test.collect(free, now), GC_REMOVED);
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "ALLOC_BENCH elf={path} family={} mode={} scenario=sparse-one-bit n={} median_ns={} p90_ns={}",
+            family.number(),
+            crate::arena_read_mode_name(test.plane.arena_read_mode()),
+            samples.len(),
+            samples[samples.len() / 2],
+            samples[samples.len() * 9 / 10]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires root, disposable netns and rebuilt embedded BPF"]
+fn gc_batch_control_cost_benchmark() {
+    use std::time::Instant;
+    for family in [Family::V4, Family::V6] {
+        let mut test = GameGc::new(family);
+        test.packet(false, GAME_PORT);
+        test.config_range(PUBLIC_PORT + GC_BATCH_CAPACITY as u16 - 1);
+        test.remove_token_fixture(INTERNAL_PORT);
+        let now = crate::get_monotonic_coarse_sec();
+        let requests: Vec<_> = (0..GC_BATCH_CAPACITY)
+            .map(|index| {
+                seed_collector_slot(
+                    &mut test,
+                    PUBLIC_PORT + index as u16,
+                    46_000 + index as u16,
+                    1,
+                    now,
+                    ARENA_ACTIVE,
+                )
+            })
+            .collect();
+        for count in [2, 4, 8, GC_BATCH_CAPACITY] {
+            let requests = &requests[..count];
+            let mut single = Vec::with_capacity(32);
+            let mut batch = Vec::with_capacity(32);
+            for iteration in 0..32 {
+                for batched in [iteration % 2 != 0, iteration % 2 == 0] {
+                    let start = Instant::now();
+                    let results = if batched {
+                        test.collector.run_batch(requests).unwrap()
+                    } else {
+                        requests
+                            .iter()
+                            .map(|request| test.collector.run(request).unwrap())
+                            .collect::<Vec<_>>()
+                    };
+                    let elapsed = start.elapsed().as_nanos();
+                    assert_eq!(results.len(), requests.len());
+                    assert!(results.iter().all(|&status| status == GC_KEEP));
+                    if batched {
+                        batch.push(elapsed);
+                    } else {
+                        single.push(elapsed);
+                    }
+                }
+            }
+            single.sort_unstable();
+            batch.sort_unstable();
+            eprintln!(
+                "GC_BENCH family={} count={count} groups=32 single_group_ns={} batch_group_ns={} single_per_record_ns={} batch_per_record_ns={}",
+                family.number(),
+                single[16],
+                batch[16],
+                single[16] / count as u128,
+                batch[16] / count as u128
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires root, disposable netns and FLOWCONE_BENCH_BPF ELF path"]
 fn packet_kernel_cost_benchmark() {
     let path = std::env::var("FLOWCONE_BENCH_BPF")
         .expect("set FLOWCONE_BENCH_BPF to the baseline or new ELF");
     let bytes = std::fs::read(&path).expect("read explicit benchmark ELF");
+    let mut object = aya_obj::Object::parse(&bytes).expect("parse benchmark ELF");
+    let has_standard_acquire = object.functions.values().any(|function| {
+        function.instructions.iter().any(|instruction| {
+            instruction.code
+                == (aya_obj::generated::BPF_STX
+                    | aya_obj::generated::BPF_ATOMIC
+                    | aya_obj::generated::BPF_DW) as u8
+                && instruction.imm == aya_obj::generated::BPF_LOAD_ACQ as i32
+        })
+    });
+    let cas = flowcone_common::ARENA_READ_CAS.to_ne_bytes();
+    let has_read_mode = object
+        .patch_map_data(std::collections::HashMap::from([(
+            "ARENA_READ_MODE",
+            (cas.as_slice(), true),
+        )]))
+        .is_ok();
+    let mode = match std::env::var("FLOWCONE_BENCH_ARENA_READ_MODE").as_deref() {
+        Ok("cas") => flowcone_common::ARENA_READ_CAS,
+        Ok("x86-tso") => flowcone_common::ARENA_READ_X86_TSO,
+        Ok("standard") => flowcone_common::ARENA_READ_STANDARD_ACQUIRE,
+        Ok("auto") | Err(_) => crate::selected_arena_read_mode(),
+        Ok(other) => panic!("unknown benchmark arena read mode: {other}"),
+    };
+    let mode = if !has_read_mode {
+        flowcone_common::ARENA_READ_CAS
+    } else if mode == flowcone_common::ARENA_READ_STANDARD_ACQUIRE && !has_standard_acquire {
+        if crate::kernel_supports_arena_tso() {
+            flowcone_common::ARENA_READ_X86_TSO
+        } else {
+            flowcone_common::ARENA_READ_CAS
+        }
+    } else {
+        mode
+    };
+    let port_change = std::env::var("FLOWCONE_BENCH_PORT_CHANGE").as_deref() == Ok("1");
     let threads = std::env::var("FLOWCONE_BENCH_THREADS")
         .map(|value| {
             value
@@ -1623,20 +2313,23 @@ fn packet_kernel_cost_benchmark() {
     );
     for family in [Family::V4, Family::V6] {
         // Load either mapping ABI through the same benchmark harness.
-        let bpf = aya::EbpfLoader::new()
-            .verifier_log_level(aya::VerifierLogLevel::DEBUG)
-            .load(&bytes)
-            .expect("load selected benchmark ELF");
-        let mut plane = DataPlane::load(bpf, "lo").expect("load benchmark TC programs");
+        let mut plane = crate::load_data_plane_with_read_mode("lo", mode, |mode| {
+            Ok(aya::EbpfLoader::new()
+                .override_global("ARENA_READ_MODE", &mode, false)
+                .verifier_log_level(aya::VerifierLogLevel::DEBUG)
+                .load(&bytes)?)
+        })
+        .expect("load benchmark TC programs");
+        let read_mode = crate::arena_read_mode_name(plane.arena_read_mode());
         let ip4 = Family::V4.public_ip();
         let config = GlobalConfig {
             wan_ip4: u32::from_ne_bytes(ip4[..4].try_into().unwrap()),
             wan_ip6: Family::V6.public_ip(),
             l2_len: 14,
-            min_port4: 1024,
-            max_port4: 65535,
-            min_port6: 1024,
-            max_port6: 65535,
+            min_port4: if port_change { PUBLIC_PORT } else { 1024 },
+            max_port4: if port_change { PUBLIC_PORT } else { 65535 },
+            min_port6: if port_change { PUBLIC_PORT } else { 1024 },
+            max_port6: if port_change { PUBLIC_PORT } else { 65535 },
             enabled_v4: 1,
             enabled_v6: 1,
             timeout_sec: TIMEOUT,
@@ -1802,7 +2495,7 @@ fn packet_kernel_cost_benchmark() {
             samples.sort_unstable();
             if threads == 1 {
                 eprintln!(
-                    "BENCH elf={path} family={} direction={} n={} median_ns={} p90_ns={}",
+                    "BENCH elf={path} mode={read_mode} port_change={port_change} family={} direction={} n={} median_ns={} p90_ns={}",
                     family.number(),
                     if incoming { "ingress" } else { "egress" },
                     samples.len(),
@@ -1811,7 +2504,7 @@ fn packet_kernel_cost_benchmark() {
                 );
             } else {
                 eprintln!(
-                    "BENCH elf={path} family={} direction={} threads={} n={} median_ns={} p90_ns={}",
+                    "BENCH elf={path} mode={read_mode} port_change={port_change} family={} direction={} threads={} n={} median_ns={} p90_ns={}",
                     family.number(),
                     if incoming { "ingress" } else { "egress" },
                     threads,

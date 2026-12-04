@@ -1,11 +1,11 @@
 //! Fragment indices refer to stable slots retired after a reader grace period.
-use crate::engine::{atomic_cmpxchg_u64, atomic_load_u64};
+use crate::engine::{acquire_arena_header, atomic_cmpxchg_u64, atomic_load_u64};
 use crate::*;
 use flowcone_common::*;
 
 #[inline(always)]
 unsafe fn acquire(p: *mut u64) -> u64 {
-    unsafe { atomic_cmpxchg_u64(p, 0, 0) }
+    unsafe { acquire_arena_header(p) }
 }
 #[inline(always)]
 fn refresh(p: *mut u64, now: u32, first: bool) -> bool {

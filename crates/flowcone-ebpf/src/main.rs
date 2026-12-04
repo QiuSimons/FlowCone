@@ -103,6 +103,9 @@ fn prepare_packet(
     Some((cfg, prepare_l2(ctx, cfg)?))
 }
 
+#[unsafe(no_mangle)]
+pub static ARENA_READ_MODE: u32 = flowcone_common::ARENA_READ_CAS;
+
 /// Double-buffered config: ACTIVE_CONFIG selects one of two immutable slots.
 #[map]
 pub static CONFIG: Array<GlobalConfig> = Array::with_max_entries(2, 0);
@@ -215,6 +218,9 @@ pub static PORT_ARENA_V6: Array<PortArena6> =
     Array::with_max_entries(PORT_STATE_ENTRIES, BPF_F_MMAPABLE);
 #[map]
 pub static SESSION_EVENTS_V4: RingBuf = RingBuf::with_byte_size(SESSION_EVENT_RINGBUF_BYTES, 0);
+
+#[map]
+pub static GC_BATCH: Array<flowcone_common::GcBatchPage> = Array::with_max_entries(1, 0);
 
 #[map]
 pub static SESSION_EVENTS_V6: RingBuf = RingBuf::with_byte_size(SESSION_EVENT_RINGBUF_BYTES, 0);

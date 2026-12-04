@@ -3,6 +3,10 @@
 
 use crate::{BindingValue4, BindingValue6, FragKey4, FragKey6, FragValue4, FragValue6};
 
+pub const ARENA_READ_CAS: u32 = 0;
+pub const ARENA_READ_X86_TSO: u32 = 1;
+pub const ARENA_READ_STANDARD_ACQUIRE: u32 = 2;
+
 pub const ARENA_FREE: u64 = 0;
 pub const ARENA_INITIALIZING: u64 = 1;
 pub const ARENA_ACTIVE: u64 = 2;

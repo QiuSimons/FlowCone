@@ -286,17 +286,62 @@ collector!(
     |_: *mut FragArena6, _: u64| false
 );
 #[inline(always)]
+fn dispatch(r: &GcRequest) -> u32 {
+    match r.family {
+        4 => collect4(r),
+        6 => collect6(r),
+        GC_FAMILY_FRAG_IN4 => frag_in4(r),
+        GC_FAMILY_FRAG_OUT4 => frag_out4(r),
+        GC_FAMILY_FRAG_IN6 => frag_in6(r),
+        GC_FAMILY_FRAG_OUT6 => frag_out6(r),
+        _ => GC_RETRY,
+    }
+}
+
+struct BatchContext {
+    page: *mut GcBatchPage,
+}
+
+unsafe extern "C" fn collect_batch_item(index: u32, raw: *mut core::ffi::c_void) -> i64 {
+    if index >= GC_BATCH_CAPACITY as u32 {
+        return 1;
+    }
+    let page = unsafe { (*raw.cast::<BatchContext>()).page };
+    // The map value remains live for this synchronous bpf_loop invocation.
+    unsafe {
+        let request = core::ptr::addr_of!((*page).requests[index as usize]);
+        (*page).results[index as usize] = dispatch(&*request);
+    }
+    0
+}
+
+#[inline(always)]
 pub fn run(ctx: &SkBuffContext) -> i64 {
     let Ok(r) = ctx.load::<GcRequest>(0) else {
         return GC_RETRY as i64;
     };
-    (match r.family {
-        4 => collect4(&r),
-        6 => collect6(&r),
-        GC_FAMILY_FRAG_IN4 => frag_in4(&r),
-        GC_FAMILY_FRAG_OUT4 => frag_out4(&r),
-        GC_FAMILY_FRAG_IN6 => frag_in6(&r),
-        GC_FAMILY_FRAG_OUT6 => frag_out6(&r),
-        _ => GC_RETRY,
-    }) as i64
+    if r.family == 0 && r.operation == GC_OP_BATCH {
+        let Some(page) = GC_BATCH.get_ptr_mut(0) else {
+            return GC_RETRY as i64;
+        };
+        let count = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*page).count)) };
+        if count == 0 || count > GC_BATCH_CAPACITY as u32 {
+            return GC_RETRY as i64;
+        }
+        let mut context = BatchContext { page };
+        let visited = unsafe {
+            aya_ebpf::helpers::bpf_loop(
+                count,
+                collect_batch_item as *mut core::ffi::c_void,
+                (&mut context as *mut BatchContext).cast(),
+                0,
+            )
+        };
+        return if visited == i64::from(count) {
+            GC_KEEP
+        } else {
+            GC_RETRY
+        } as i64;
+    }
+    dispatch(&r) as i64
 }

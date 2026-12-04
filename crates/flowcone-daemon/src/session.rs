@@ -11,7 +11,7 @@ use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::mm::{MapFlags, ProtFlags};
 use rustix::net::RecvFlags;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap as IdentityMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Userspace atomic view of a BPF_F_MMAPABLE array map.
@@ -415,6 +415,240 @@ type FragmentIndices = (
     HashMap<MapData, FragKey6, u64>,
 );
 
+#[derive(Default)]
+struct GcWorkQueue {
+    stage_a: VecDeque<GcRequest>,
+    quarantine: Vec<GcRequest>,
+    ready: VecDeque<GcRequest>,
+    // Identity includes token phase to preserve recovery request selection.
+    pending: IdentityMap<(u32, u64), usize>,
+}
+
+impl GcWorkQueue {
+    fn enqueue(&mut self, request: GcRequest) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.pending.entry((request.family, request.token))
+        {
+            entry.insert(1);
+            self.stage_a.push_back(request);
+        }
+    }
+
+    fn retain(&mut self, request: &GcRequest) {
+        // Configuration retries may retain different operations for one token.
+        *self
+            .pending
+            .entry((request.family, request.token))
+            .or_default() += 1;
+    }
+
+    fn complete(&mut self, request: &GcRequest) {
+        let identity = (request.family, request.token);
+        if let Some(count) = self.pending.get_mut(&identity) {
+            *count -= 1;
+            if *count == 0 {
+                self.pending.remove(&identity);
+            }
+        }
+    }
+
+    fn retain_stage_a(&mut self, request: GcRequest) {
+        self.retain(&request);
+        self.stage_a.push_back(request);
+    }
+
+    fn retain_quarantine(&mut self, requests: &mut Vec<GcRequest>) {
+        for request in requests.drain(..) {
+            self.retain(&request);
+            self.quarantine.push(request);
+        }
+    }
+
+    fn retain_ready(&mut self, requests: impl IntoIterator<Item = GcRequest>) {
+        for request in requests {
+            self.retain(&request);
+            self.ready.push_back(request);
+        }
+    }
+}
+
+#[cfg(test)]
+mod gc_work_tests {
+    use super::*;
+
+    fn request(index: u16, generation: u64, phase: u64) -> GcRequest {
+        GcRequest {
+            family: 4,
+            token: arena_token(index, generation, phase),
+            operation: GC_OP_RETIRE,
+            ..Default::default()
+        }
+    }
+
+    fn assert_index(work: &GcWorkQueue) {
+        let mut identities = IdentityMap::new();
+        for request in work
+            .stage_a
+            .iter()
+            .chain(work.quarantine.iter())
+            .chain(work.ready.iter())
+        {
+            *identities
+                .entry((request.family, request.token))
+                .or_insert(0) += 1;
+        }
+        assert_eq!(identities, work.pending);
+    }
+
+    #[test]
+    fn pending_work_survives_stage_transitions_and_partial_failure() {
+        let mut work = GcWorkQueue::default();
+        let retired = request(1000, 1, ARENA_ACTIVE);
+        let retry = request(1001, 1, ARENA_ACTIVE);
+        let kept = request(1002, 1, ARENA_ACTIVE);
+        for r in [retired, retry, kept, retired] {
+            work.enqueue(r);
+        }
+        let mut batch: Vec<_> = work.stage_a.drain(..).collect();
+        // A failed transport returns the unchanged batch to the queue.
+        work.stage_a.extend(batch.drain(..));
+        work.enqueue(retired);
+        assert_index(&work);
+        assert_eq!(work.stage_a.len(), 3);
+        let batch: Vec<_> = work.stage_a.drain(..).collect();
+        work.quarantine.push(batch[0]);
+        work.stage_a.push_back(batch[1]);
+        work.complete(&batch[2]);
+        work.enqueue(retired);
+        assert_index(&work);
+        // A failed grace period leaves quarantine and its identity intact.
+        assert_eq!(work.quarantine.len(), 1);
+        work.ready.extend(work.quarantine.drain(..));
+        let release = work.ready.pop_front().unwrap();
+        work.ready.push_back(release);
+        work.enqueue(release);
+        assert_index(&work);
+        let release = work.ready.pop_front().unwrap();
+        work.complete(&release);
+        work.enqueue(release);
+        work.enqueue(kept);
+        assert_index(&work);
+        assert_eq!(work.stage_a.len(), 3);
+    }
+
+    #[test]
+    fn exact_tokens_preserve_recovery_selection_and_successors() {
+        let mut work = GcWorkQueue::default();
+        let first = request(1000, 1, ARENA_INITIALIZING);
+        let mut recovery = first;
+        recovery.operation = GC_OP_RECOVER;
+        work.enqueue(recovery);
+        work.enqueue(first);
+        work.enqueue(request(1000, 1, ARENA_RETIRED));
+        work.enqueue(request(1000, 2, ARENA_ACTIVE));
+        let mut other_family = first;
+        other_family.family = 6;
+        work.enqueue(other_family);
+        assert_index(&work);
+        assert_eq!(work.stage_a.len(), 4);
+        assert_eq!(work.stage_a.front().unwrap().operation, GC_OP_RECOVER);
+    }
+
+    #[test]
+    fn configuration_failures_preserve_distinct_operations_for_one_token() {
+        let mut work = GcWorkQueue::default();
+        let queued = request(1000, 1, ARENA_ACTIVE);
+        let retiring = request(1001, 1, ARENA_ACTIVE);
+        let releasing = request(1002, 1, ARENA_ACTIVE);
+        work.enqueue(queued);
+        let mut recovery = queued;
+        recovery.operation = GC_OP_RECOVER;
+        work.retain_stage_a(recovery);
+        let mut pending = vec![queued, retiring];
+        work.retain_quarantine(&mut pending);
+        assert!(pending.is_empty());
+        work.retain_ready([queued, retiring, releasing]);
+        assert_index(&work);
+        assert_eq!(
+            (work.stage_a.len(), work.quarantine.len(), work.ready.len()),
+            (2, 2, 3)
+        );
+        assert_eq!(work.stage_a[1].operation, GC_OP_RECOVER);
+        assert!(work.stage_a.iter().any(|r| r.operation == GC_OP_RECOVER));
+        let release = work.ready.pop_front().unwrap();
+        work.complete(&release);
+        work.enqueue(queued);
+        assert_eq!(work.stage_a.len(), 2);
+        assert_index(&work);
+        while let Some(r) = work.ready.pop_front() {
+            work.complete(&r);
+        }
+        work.enqueue(request(1002, 2, ARENA_ACTIVE));
+        assert_index(&work);
+        assert!(
+            !work
+                .pending
+                .contains_key(&(releasing.family, releasing.token))
+        );
+        assert!(work.pending.contains_key(&(queued.family, queued.token)));
+    }
+
+    #[test]
+    #[ignore = "control-plane enqueue cost comparison"]
+    fn gc_enqueue_cost_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for (count, duplicates) in [(64, 0), (64, 64), (1024, 0), (1024, 1024)] {
+            let requests: Vec<_> = (0..count)
+                .map(|index| request(index, 1, ARENA_ACTIVE))
+                .collect();
+            let mut indexed = Vec::new();
+            let mut linear = Vec::new();
+            for round in 0..32 {
+                for index in if round % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
+                    let start = Instant::now();
+                    if index {
+                        let mut work = GcWorkQueue::default();
+                        for r in requests
+                            .iter()
+                            .chain(requests.iter().rev().take(duplicates))
+                        {
+                            work.enqueue(black_box(*r));
+                        }
+                        black_box(work);
+                        indexed.push(start.elapsed().as_nanos());
+                    } else {
+                        let mut work: VecDeque<GcRequest> = VecDeque::new();
+                        for r in requests
+                            .iter()
+                            .chain(requests.iter().rev().take(duplicates))
+                        {
+                            let r = black_box(*r);
+                            if !work
+                                .iter()
+                                .any(|q| q.family == r.family && q.token == r.token)
+                            {
+                                work.push_back(r);
+                            }
+                        }
+                        black_box(work);
+                        linear.push(start.elapsed().as_nanos());
+                    }
+                }
+            }
+            indexed.sort_unstable();
+            linear.sort_unstable();
+            eprintln!(
+                "GC_DEDUP_BENCH unique={count} duplicate={duplicates} linear_ns={} indexed_ns={}",
+                linear[16], indexed[16]
+            );
+        }
+    }
+}
+
 pub struct SessionManager {
     config_map: Array<MapData, GlobalConfig>,
     active_map: Array<MapData, u32>,
@@ -446,9 +680,7 @@ pub struct SessionManager {
     max_port: u16,
     heap4: BinaryHeap<Expiry4>,
     heap6: BinaryHeap<Expiry6>,
-    stage_a: VecDeque<GcRequest>,
-    quarantine: Vec<GcRequest>,
-    ready: VecDeque<GcRequest>,
+    gc_work: GcWorkQueue,
     recovery_cursor: Option<usize>,
     lost_notifications: bool,
     reserved4_ports: Vec<u16>,
@@ -643,9 +875,7 @@ impl SessionManager {
             max_port: 0,
             heap4: BinaryHeap::new(),
             heap6: BinaryHeap::new(),
-            stage_a: VecDeque::new(),
-            quarantine: Vec::new(),
-            ready: VecDeque::new(),
+            gc_work: GcWorkQueue::default(),
             recovery_cursor: None,
             lost_notifications: false,
             reserved4_ports: Vec::new(),
@@ -925,15 +1155,7 @@ impl SessionManager {
         ))
     }
     fn enqueue(&mut self, r: GcRequest) {
-        if !self
-            .stage_a
-            .iter()
-            .chain(self.quarantine.iter())
-            .chain(self.ready.iter())
-            .any(|q| q.family == r.family && q.token == r.token)
-        {
-            self.stage_a.push_back(r);
-        }
+        self.gc_work.enqueue(r);
     }
     fn scan_recovery(&mut self, now: u32, timeout: u32) {
         let Some(mut cursor) = self.recovery_cursor else {
@@ -949,7 +1171,7 @@ impl SessionManager {
         ];
         let total: usize = families.iter().map(|(_, n)| *n as usize).sum();
         for _ in 0..GC_MAX_OPERATIONS_PER_TICK {
-            if cursor >= total || self.stage_a.len() >= GC_EXPIRY_MAX_PER_TICK {
+            if cursor >= total || self.gc_work.stage_a.len() >= GC_EXPIRY_MAX_PER_TICK {
                 break;
             }
             let mut local = cursor;
@@ -1085,7 +1307,7 @@ impl SessionManager {
             let _ = self.gc_flags.set(0, &0, 0);
         }
         self.scan_recovery(now, timeout);
-        let budget = (GC_EXPIRY_MAX_PER_TICK - self.stage_a.len()) / 2;
+        let budget = (GC_EXPIRY_MAX_PER_TICK - self.gc_work.stage_a.len()) / 2;
         let mut selected = Vec::new();
         let mut heap = std::mem::take(&mut self.heap4);
         let mut lost = std::mem::take(&mut self.lost_notifications);
@@ -1111,7 +1333,7 @@ impl SessionManager {
                 self.enqueue(r);
             }
         }
-        let budget = GC_EXPIRY_MAX_PER_TICK - self.stage_a.len();
+        let budget = GC_EXPIRY_MAX_PER_TICK - self.gc_work.stage_a.len();
         let mut selected = Vec::new();
         let mut heap = std::mem::take(&mut self.heap6);
         let mut lost = std::mem::take(&mut self.lost_notifications);
@@ -1177,21 +1399,40 @@ impl SessionManager {
     }
 
     fn release_ready(&mut self, ops: &mut usize, swept: &mut [usize; 2]) {
-        let count = self.ready.len().min(GC_MAX_OPERATIONS_PER_TICK - *ops);
-        for _ in 0..count {
-            let mut r = self.ready.pop_front().unwrap();
-            r.operation = GC_OP_RELEASE;
-            *ops += 1;
-            match self.gc.run(&r) {
-                Ok(GC_REMOVED) => {
-                    if r.family == 4 {
-                        swept[0] += 1;
-                    } else if r.family == 6 {
-                        swept[1] += 1;
+        let count = self
+            .gc_work
+            .ready
+            .len()
+            .min(GC_MAX_OPERATIONS_PER_TICK - *ops);
+        for offset in (0..count).step_by(flowcone_common::GC_BATCH_CAPACITY) {
+            let len = (count - offset).min(flowcone_common::GC_BATCH_CAPACITY);
+            let requests: Vec<_> = self
+                .gc_work
+                .ready
+                .drain(..len)
+                .map(|mut request| {
+                    request.operation = GC_OP_RELEASE;
+                    request
+                })
+                .collect();
+            *ops += len;
+            let Ok(results) = self.gc.run_batch(&requests) else {
+                self.gc_work.ready.extend(requests);
+                continue;
+            };
+            for (request, result) in requests.into_iter().zip(results) {
+                match result {
+                    GC_REMOVED => {
+                        self.gc_work.complete(&request);
+                        if request.family == 4 {
+                            swept[0] += 1;
+                        } else if request.family == 6 {
+                            swept[1] += 1;
+                        }
                     }
+                    flowcone_common::GC_KEEP => self.gc_work.complete(&request),
+                    _ => self.gc_work.ready.push_back(request),
                 }
-                Ok(flowcone_common::GC_KEEP) => {}
-                _ => self.ready.push_back(r),
             }
         }
         let freed = self.gc.take_reclaimed_families();
@@ -1202,20 +1443,20 @@ impl SessionManager {
         }
     }
     fn drain_quarantine(&mut self, ops: &mut usize, swept: &mut [usize; 2]) -> bool {
-        if !self.quarantine.is_empty() {
+        if !self.gc_work.quarantine.is_empty() {
             if let Err(e) = self.quiescence.wait() {
                 eprintln!("flowcone: arena release postponed: {e}");
                 return false;
             }
-            self.ready.extend(self.quarantine.drain(..));
+            self.gc_work.ready.extend(self.gc_work.quarantine.drain(..));
         }
         self.release_ready(ops, swept);
         true
     }
     fn gc_backlog(&self, now: u32) -> bool {
-        !self.stage_a.is_empty()
-            || !self.quarantine.is_empty()
-            || !self.ready.is_empty()
+        !self.gc_work.stage_a.is_empty()
+            || !self.gc_work.quarantine.is_empty()
+            || !self.gc_work.ready.is_empty()
             || self.recovery_cursor.is_some()
             || self.lost_notifications
             || self.heap4.peek().is_some_and(|Reverse((d, ..))| *d < now)
@@ -1229,34 +1470,54 @@ impl SessionManager {
         if !self.drain_quarantine(&mut ops, &mut swept) {
             return (swept[0], swept[1], true);
         }
-        if self.ready.is_empty() && self.stage_a.is_empty() {
+        if self.gc_work.ready.is_empty() && self.gc_work.stage_a.is_empty() {
             self.prepare_gc(now, timeout);
         }
-        if self.stage_a.iter().any(|r| r.operation == GC_OP_RECOVER)
+        if self
+            .gc_work
+            .stage_a
+            .iter()
+            .any(|r| r.operation == GC_OP_RECOVER)
             && let Err(e) = self.quiescence.wait()
         {
             eprintln!("flowcone: arena publisher recovery postponed: {e}");
             return (swept[0], swept[1], true);
         }
         let count = self
+            .gc_work
             .stage_a
             .len()
             .min((GC_MAX_OPERATIONS_PER_TICK - ops) / 2)
             .min(GC_EXPIRY_MAX_PER_TICK);
-        for _ in 0..count {
-            let mut r = self.stage_a.pop_front().unwrap();
-            r.now = now;
-            ops += 1;
-            match self.gc.run(&r) {
-                Ok(GC_RETIRED) => self.quarantine.push(r),
-                Ok(flowcone_common::GC_KEEP) => {
-                    // A refresh after heap selection must retain its new deadline.
-                    self.reschedule_hint(&r, now, timeout);
-                    if r.operation == GC_OP_RECOVER {
-                        self.lost_notifications = true;
+        for offset in (0..count).step_by(flowcone_common::GC_BATCH_CAPACITY) {
+            let len = (count - offset).min(flowcone_common::GC_BATCH_CAPACITY);
+            let requests: Vec<_> = self
+                .gc_work
+                .stage_a
+                .drain(..len)
+                .map(|mut request| {
+                    request.now = now;
+                    request
+                })
+                .collect();
+            ops += len;
+            let Ok(results) = self.gc.run_batch(&requests) else {
+                self.gc_work.stage_a.extend(requests);
+                continue;
+            };
+            for (request, result) in requests.into_iter().zip(results) {
+                match result {
+                    GC_RETIRED => self.gc_work.quarantine.push(request),
+                    flowcone_common::GC_KEEP => {
+                        // A refresh after heap selection must retain its new deadline.
+                        self.reschedule_hint(&request, now, timeout);
+                        self.gc_work.complete(&request);
+                        if request.operation == GC_OP_RECOVER {
+                            self.lost_notifications = true;
+                        }
                     }
+                    _ => self.gc_work.stage_a.push_back(request),
                 }
-                _ => self.stage_a.push_back(r),
             }
         }
         self.drain_quarantine(&mut ops, &mut swept);
@@ -1266,9 +1527,9 @@ impl SessionManager {
     pub fn is_idle(&self) -> bool {
         self.heap4.is_empty()
             && self.heap6.is_empty()
-            && self.stage_a.is_empty()
-            && self.quarantine.is_empty()
-            && self.ready.is_empty()
+            && self.gc_work.stage_a.is_empty()
+            && self.gc_work.quarantine.is_empty()
+            && self.gc_work.ready.is_empty()
             && self.recovery_cursor.is_none()
             && !self.lost_notifications
     }
@@ -1436,8 +1697,8 @@ impl SessionManager {
                     Ok(GC_RETIRED) => pending.push(r),
                     Ok(flowcone_common::GC_KEEP) => {}
                     _ => {
-                        self.stage_a.push_back(r);
-                        self.quarantine.append(&mut pending);
+                        self.gc_work.retain_stage_a(r);
+                        self.gc_work.retain_quarantine(&mut pending);
                         return false;
                     }
                 }
@@ -1453,7 +1714,7 @@ impl SessionManager {
             return true;
         }
         if self.quiescence.wait().is_err() {
-            self.quarantine.append(pending);
+            self.gc_work.retain_quarantine(pending);
             return false;
         }
         while let Some(mut r) = pending.pop() {
@@ -1461,8 +1722,8 @@ impl SessionManager {
             match self.gc.run(&r) {
                 Ok(GC_REMOVED) | Ok(flowcone_common::GC_KEEP) => {}
                 _ => {
-                    self.ready.push_back(r);
-                    self.ready.extend(pending.drain(..));
+                    self.gc_work
+                        .retain_ready(std::iter::once(r).chain(pending.drain(..)));
                     return false;
                 }
             }

@@ -4,9 +4,7 @@ use aya_ebpf::{
         BPF_F_CURRENT_NETNS, bpf_sock_tuple, bpf_sock_tuple__bindgen_ty_1,
         bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2,
     },
-    helpers::{
-        bpf_csum_diff, bpf_ktime_get_coarse_ns, bpf_loop, bpf_sk_lookup_udp, bpf_sk_release,
-    },
+    helpers::{bpf_ktime_get_coarse_ns, bpf_loop, bpf_sk_lookup_udp, bpf_sk_release},
     maps::{Array, PerCpuArray},
     programs::TcContext,
 };
@@ -262,26 +260,7 @@ fn push_port_exhausted_v6() {
 
 #[inline(always)]
 pub fn ipv6_addr_diff(old_ip: &[u8; 16], new_ip: &[u8; 16]) -> Option<u32> {
-    let mut old_w = [0u32; 4];
-    let mut new_w = [0u32; 4];
-    let mut i = 0;
-    while i < 4 {
-        old_w[i] = u32::from_ne_bytes([
-            old_ip[i * 4],
-            old_ip[i * 4 + 1],
-            old_ip[i * 4 + 2],
-            old_ip[i * 4 + 3],
-        ]);
-        new_w[i] = u32::from_ne_bytes([
-            new_ip[i * 4],
-            new_ip[i * 4 + 1],
-            new_ip[i * 4 + 2],
-            new_ip[i * 4 + 3],
-        ]);
-        i += 1;
-    }
-    let diff = unsafe { bpf_csum_diff(old_w.as_mut_ptr(), 16, new_w.as_mut_ptr(), 16, 0) };
-    if diff < 0 { None } else { Some(diff as u32) }
+    Some(flowcone_common::ipv6_checksum_diff(old_ip, new_ip))
 }
 
 /// Fix up the IPv4 header and UDP checksums after an address/port rewrite.
@@ -296,12 +275,7 @@ pub fn fixup_csum_v4(
     old_port: u16,
     new_port: u16,
 ) -> bool {
-    let l3_off = ip_rel + IPV4_CSUM_OFFSET;
-    if ctx
-        .skb
-        .l3_csum_replace(l3_off, old_ip as u64, new_ip as u64, CSUM_FIELD_U32)
-        .is_err()
-    {
+    if !fixup_l3_v4(ctx, ip_rel, old_ip, new_ip) {
         return false;
     }
 
@@ -314,6 +288,7 @@ pub fn fixup_csum_v4(
             BPF_F_MARK_MANGLED_0 | BPF_F_PSEUDO_HDR | CSUM_FIELD_U32,
         )
         .is_ok()
+        // CHECKSUM_PARTIAL seeds exclude transport-port changes.
         && (old_port == new_port
             || ctx
                 .skb
@@ -329,14 +304,23 @@ pub fn fixup_csum_v4(
 /// Fix up IPv4 header checksum for non-initial fragments.
 #[inline(always)]
 pub fn fixup_l3_v4(ctx: &TcContext, ip_rel: usize, old_ip: u32, new_ip: u32) -> bool {
-    ctx.skb
-        .l3_csum_replace(
-            ip_rel + IPV4_CSUM_OFFSET,
-            old_ip as u64,
-            new_ip as u64,
-            CSUM_FIELD_U32,
-        )
-        .is_ok()
+    let data = ctx.data();
+    let offset = ip_rel + IPV4_CSUM_OFFSET;
+    if data + offset + 2 > ctx.data_end() {
+        return false;
+    }
+    // TC direct writes use the verifier-generated writable-skb prologue.
+    // The IPv4 header checksum update does not modify skb checksum metadata.
+    unsafe {
+        let checksum = (data + offset) as *mut u16;
+        let updated = flowcone_common::ipv4_header_checksum(
+            core::ptr::read_unaligned(checksum),
+            old_ip,
+            new_ip,
+        );
+        core::ptr::write_unaligned(checksum, updated);
+    }
+    true
 }
 
 #[inline(always)]
@@ -578,7 +562,33 @@ pub fn refresh_inbound_v6(target: *mut BindingValue6, now: u32, timeout: u32) ->
 // Acquire ACTIVE publication before reading the immutable slot payload.
 #[inline(always)]
 pub(crate) unsafe fn acquire_arena_header(header: *mut u64) -> u64 {
-    unsafe { atomic_cmpxchg_u64(header, 0, 0) }
+    let mode = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(crate::ARENA_READ_MODE)) };
+    if mode == flowcone_common::ARENA_READ_STANDARD_ACQUIRE {
+        let value;
+        unsafe {
+            core::arch::asm!(
+                "{value} = load_acquire((u64 *)({header} + 0))",
+                header = in(reg) header,
+                value = lateout(reg) value,
+                options(nostack),
+            );
+        }
+        value
+    } else if mode == flowcone_common::ARENA_READ_X86_TSO {
+        let value;
+        // x86-64 orders aligned loads; the asm memory clobber orders payload reads.
+        unsafe {
+            core::arch::asm!(
+                "{value} = *(u64 *)({header} + 0)",
+                header = in(reg) header,
+                value = lateout(reg) value,
+                options(nostack),
+            );
+        }
+        value
+    } else {
+        unsafe { atomic_cmpxchg_u64(header, 0, 0) }
+    }
 }
 
 trait PortArenaOps: Copy {
@@ -679,24 +689,15 @@ impl PortArenaOps for PortArena6 {
     }
 }
 
-#[inline(always)]
-fn arena_reserved_state<A: PortArenaOps>(map: &Array<A>, port: u16) -> u16 {
-    map.get_ptr_mut(port as u32)
-        .map(|ptr| arena_reserved(unsafe { acquire_arena_header(A::header(ptr)) }))
-        .unwrap_or(flowcone_common::RESERVED_PORT_BIT)
-}
-
 // Only the FREE header CAS grants ownership; bitmap and cache entries are hints.
 #[inline(always)]
-fn claim_arena_port<A: PortArenaOps>(
-    map: &Array<A>,
+fn claim_arena_slot<A: PortArenaOps>(
+    ptr: *mut A,
     port: u16,
     value: &A::Value,
     wan: &<A::Value as BindingOps>::Ip,
 ) -> u32 {
-    let Some(ptr) = map.get_ptr_mut(port as u32) else {
-        return 0;
-    };
+    // Socket checks may race with reservation updates; acquire the header again.
     let header_ptr = A::header(ptr);
     let before = unsafe { acquire_arena_header(header_ptr) };
     let reserved = arena_reserved(before);
@@ -956,14 +957,18 @@ macro_rules! impl_alloc_port {
             }
             let (is_even, slot, mask) = flowcone_common::port_to_bitmap_coords(port);
             let map = if is_even { &$even_map } else { &$odd_map };
-            let res_state = arena_reserved_state(&$arena_map, port);
+            let Some(slot_ptr) = $arena_map.get_ptr_mut(port as u32) else {
+                return 0;
+            };
+            let res_state =
+                arena_reserved(unsafe { acquire_arena_header(PortArenaOps::header(slot_ptr)) });
             if flowcone_common::reserved_state_is_reserved(res_state)
                 || $sk_busy_fn(ctx, wan_ip, u16::to_be(port))
             {
                 bitmap_set_bit(map, slot, mask);
                 return 0;
             }
-            let claimed = claim_arena_port(&$arena_map, port, in_val, wan_ip);
+            let claimed = claim_arena_slot(slot_ptr, port, in_val, wan_ip);
             if claimed != 0 {
                 bitmap_set_bit(map, slot, mask);
             }
@@ -977,13 +982,17 @@ macro_rules! impl_alloc_port {
             port: u16,
             in_val: &$val_ty,
         ) -> u32 {
-            let res_state = arena_reserved_state(&$arena_map, port);
+            let Some(slot_ptr) = $arena_map.get_ptr_mut(port as u32) else {
+                return 0;
+            };
+            let res_state =
+                arena_reserved(unsafe { acquire_arena_header(PortArenaOps::header(slot_ptr)) });
             if flowcone_common::reserved_state_is_reserved(res_state)
                 || $sk_busy_fn(ctx, wan_ip, u16::to_be(port))
             {
                 return 0;
             }
-            let claimed = claim_arena_port(&$arena_map, port, in_val, wan_ip);
+            let claimed = claim_arena_slot(slot_ptr, port, in_val, wan_ip);
             if claimed != 0 {
                 let (is_even, slot, mask) = flowcone_common::port_to_bitmap_coords(port);
                 bitmap_set_bit(if is_even { &$even_map } else { &$odd_map }, slot, mask);
@@ -992,35 +1001,41 @@ macro_rules! impl_alloc_port {
         }
 
         // A header collision does not rule out the remaining ports in this word.
-        fn $bit_name(index: u32, raw: *mut core::ffi::c_void) -> i64 {
+        fn $bit_name(_index: u32, raw: *mut core::ffi::c_void) -> i64 {
             // SAFETY: both contexts remain on live stack frames throughout the
-            // synchronous bpf_loop helpers; index selects one of the 64 bits.
+            // synchronous bpf_loop helpers.
             let scan = unsafe { &mut *raw.cast::<PortScan<'_, $wan_arg_ty, $val_ty>>() };
-            let mask = 1u64 << (index & 63);
-            if scan.free & mask == 0 {
-                return 0;
+            if scan.free == 0 {
+                return 1;
             }
-            let port = ((scan.slot as u16) << 7)
-                + ((index & 63) as u16 * 2)
-                + if scan.even { 0 } else { 1 };
+            let bit = scan.free.trailing_zeros() & 63;
+            let mask = 1u64 << bit;
+            scan.free &= !mask;
+            let exhausted = i64::from(scan.free == 0);
+            let port = ((scan.slot as u16) << 7) + (bit as u16 * 2) + if scan.even { 0 } else { 1 };
             if port < scan.min || port > scan.max {
-                return 0;
+                return exhausted;
             }
             let map = if scan.even { &$even_map } else { &$odd_map };
-            let res_state = arena_reserved_state(&$arena_map, port);
+            let Some(slot_ptr) = $arena_map.get_ptr_mut(port as u32) else {
+                scan.allocated = PORT_SCAN_ABORTED;
+                return 1;
+            };
+            let res_state =
+                arena_reserved(unsafe { acquire_arena_header(PortArenaOps::header(slot_ptr)) });
             if flowcone_common::reserved_state_is_reserved(res_state)
                 || $sk_busy_fn(scan.ctx, scan.wan_ip, u16::to_be(port))
             {
                 bitmap_set_bit(map, scan.slot, mask);
-                return 0;
+                return exhausted;
             }
-            let claimed = claim_arena_port(&$arena_map, port, scan.in_val, scan.wan_ip);
+            let claimed = claim_arena_slot(slot_ptr, port, scan.in_val, scan.wan_ip);
             if claimed != 0 {
                 bitmap_set_bit(map, scan.slot, mask);
                 scan.allocated = claimed as u64;
                 1
             } else {
-                0
+                exhausted
             }
         }
 
@@ -1051,7 +1066,7 @@ macro_rules! impl_alloc_port {
             // The nested callback mutably borrows the same context. End the
             // outer borrow before the helper and reborrow after it returns.
             let scan = unsafe { &mut *raw.cast::<PortScan<'_, $wan_arg_ty, $val_ty>>() };
-            if visited != 64 && scan.allocated == 0 {
+            if visited < 0 || visited != 64 && scan.free != 0 && scan.allocated == 0 {
                 scan.allocated = PORT_SCAN_ABORTED;
             }
             if scan.allocated != 0 { 1 } else { 0 }

@@ -3,7 +3,10 @@
 use aya::Ebpf;
 use aya::maps::{Array, MapData};
 use aya::programs::{SocketFilter, TestRun, TestRunOptions};
-use flowcone_common::{GC_KEEP, GC_PORT_REMOVED, GC_REMOVED, GC_RETIRED, GC_RETRY, GcRequest};
+use flowcone_common::{
+    GC_BATCH_CAPACITY, GC_KEEP, GC_OP_BATCH, GC_PORT_REMOVED, GC_REMOVED, GC_RETIRED, GC_RETRY,
+    GcBatchPage, GcRequest,
+};
 use std::cell::Cell;
 
 const PROGRAM_NAME: &str = "flowcone_gc";
@@ -11,6 +14,7 @@ const PROGRAM_NAME: &str = "flowcone_gc";
 /// Collector program and allocator wakeup state.
 pub struct GcRunner {
     program: SocketFilter,
+    batch: Array<MapData, GcBatchPage>,
     allocator_epoch: Array<MapData, u64>,
     batch_failed: Cell<bool>,
     reclaimed_families: Cell<u8>,
@@ -39,8 +43,14 @@ impl GcRunner {
             .ok_or("map ALLOC_RETRY_EPOCH not found")?
             .try_into()
             .map_err(|e| format!("open allocator retry epoch: {e}"))?;
+        let batch = bpf
+            .take_map("GC_BATCH")
+            .ok_or("map GC_BATCH not found")?
+            .try_into()
+            .map_err(|e| format!("open collector batch: {e}"))?;
         Ok(Self {
             program,
+            batch,
             allocator_epoch,
             batch_failed: Cell::new(false),
             reclaimed_families: Cell::new(0),
@@ -75,6 +85,50 @@ impl GcRunner {
         self.record_result(request, result)
     }
 
+    /// Run a bounded chunk. Failed transport leaves every request retryable.
+    pub fn run_batch(&mut self, requests: &[GcRequest]) -> Result<Vec<u32>, String> {
+        let result = self.execute_batch(requests);
+        if result.is_err() {
+            self.batch_failed.set(true);
+        }
+        result
+    }
+
+    fn execute_batch(&mut self, requests: &[GcRequest]) -> Result<Vec<u32>, String> {
+        if requests.is_empty() || requests.len() > GC_BATCH_CAPACITY {
+            return Err(format!("invalid collector batch size {}", requests.len()));
+        }
+        if requests.len() < 8 {
+            return requests.iter().map(|request| self.run(request)).collect();
+        }
+        let mut page = GcBatchPage {
+            count: requests.len() as u32,
+            ..Default::default()
+        };
+        page.requests[..requests.len()].copy_from_slice(requests);
+        self.batch
+            .set(0, &page, 0)
+            .map_err(|e| format!("write collector batch: {e}"))?;
+        let marker = GcRequest {
+            family: 0,
+            operation: GC_OP_BATCH,
+            ..Default::default()
+        };
+        if self.execute(&marker)? != GC_KEEP {
+            return Err("collector batch did not complete".into());
+        }
+        let page = self
+            .batch
+            .get(&0, 0)
+            .map_err(|e| format!("read collector batch: {e}"))?;
+        validate_batch_results(&page, requests.len())?;
+        requests
+            .iter()
+            .zip(page.results)
+            .map(|(request, result)| self.record_result(request, result))
+            .collect()
+    }
+
     fn execute(&self, request: &GcRequest) -> Result<u32, String> {
         // TEST_RUN strips Ethernet; the collector reads the request at skb offset zero.
         // Encode the native-endian ABI explicitly, preserving network-order ports.
@@ -104,27 +158,93 @@ impl GcRunner {
     }
 
     fn record_result(&self, request: &GcRequest, result: u32) -> Result<u32, String> {
-        match result {
-            GC_PORT_REMOVED => {
-                let family = match request.family {
-                    4 => 1,
-                    6 => 2,
-                    _ => 0,
-                };
-                self.reclaimed_families
-                    .set(self.reclaimed_families.get() | family);
-                // Only a port release invalidates allocator backoff.
-                Ok(GC_REMOVED)
-            }
-            GC_KEEP | GC_REMOVED | GC_RETIRED => Ok(result),
-            GC_RETRY => {
-                self.batch_failed.set(true);
-                Ok(GC_RETRY)
-            }
-            other => {
-                self.batch_failed.set(true);
-                Err(format!("{PROGRAM_NAME} returned unexpected status {other}"))
-            }
+        let (status, family) = normalize_result(request.family, result)
+            .inspect_err(|_| self.batch_failed.set(true))?;
+        self.reclaimed_families
+            .set(self.reclaimed_families.get() | family);
+        if status == GC_RETRY {
+            self.batch_failed.set(true);
         }
+        Ok(status)
+    }
+}
+
+fn normalize_result(family: u32, result: u32) -> Result<(u32, u8), String> {
+    match result {
+        GC_PORT_REMOVED => Ok((
+            GC_REMOVED,
+            match family {
+                4 => 1,
+                6 => 2,
+                _ => 0,
+            },
+        )),
+        GC_KEEP | GC_REMOVED | GC_RETIRED | GC_RETRY => Ok((result, 0)),
+        other => Err(format!("{PROGRAM_NAME} returned unexpected status {other}")),
+    }
+}
+
+fn validate_batch_results(page: &GcBatchPage, count: usize) -> Result<(), String> {
+    if page.count as usize != count || count == 0 || count > GC_BATCH_CAPACITY {
+        return Err("collector batch count changed".into());
+    }
+    for &result in &page.results[..count] {
+        normalize_result(0, result)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_batch_results_keep_request_order_and_release_families() {
+        let families = [4, 6, 4, 6, 14, 4];
+        let mut page = GcBatchPage {
+            count: families.len() as u32,
+            ..Default::default()
+        };
+        page.results[..families.len()].copy_from_slice(&[
+            GC_RETIRED,
+            GC_RETRY,
+            GC_PORT_REMOVED,
+            GC_PORT_REMOVED,
+            GC_REMOVED,
+            GC_KEEP,
+        ]);
+        validate_batch_results(&page, families.len()).unwrap();
+        let mapped: Vec<_> = families
+            .iter()
+            .zip(page.results)
+            .map(|(&family, result)| normalize_result(family, result).unwrap())
+            .collect();
+        assert_eq!(
+            mapped,
+            [
+                (GC_RETIRED, 0),
+                (GC_RETRY, 0),
+                (GC_REMOVED, 1),
+                (GC_REMOVED, 2),
+                (GC_REMOVED, 0),
+                (GC_KEEP, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_count_or_status_discards_the_batch_before_accounting() {
+        let mut page = GcBatchPage {
+            count: 2,
+            ..Default::default()
+        };
+        page.results[0] = GC_PORT_REMOVED;
+        page.results[1] = u32::MAX;
+        assert!(validate_batch_results(&page, 2).is_err());
+        page.results[1] = GC_RETRY;
+        assert!(validate_batch_results(&page, 2).is_ok());
+        assert!(validate_batch_results(&page, 1).is_err());
+        assert!(validate_batch_results(&page, 0).is_err());
+        assert!(validate_batch_results(&page, GC_BATCH_CAPACITY + 1).is_err());
     }
 }

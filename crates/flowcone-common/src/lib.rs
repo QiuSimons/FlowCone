@@ -1,7 +1,11 @@
 #![no_std]
 
 mod arena;
+mod checksum;
+mod gc_batch;
 pub use arena::*;
+pub use checksum::{ipv4_header_checksum, ipv6_checksum_diff};
+pub use gc_batch::*;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
