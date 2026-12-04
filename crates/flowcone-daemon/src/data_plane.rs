@@ -490,6 +490,15 @@ impl DataPlane {
             load_classifier(&mut bpf, name)?;
         }
 
+        // Legacy test objects lack the separate IPv6 first-fragment target.
+        #[cfg(test)]
+        let arena_fragments = bpf.map("PORT_ARENA_V6").is_some();
+        #[cfg(not(test))]
+        let arena_fragments = true;
+        if arena_fragments {
+            load_classifier(&mut bpf, "flowcone_frag_v6_ingress_first")?;
+        }
+
         let ingress_target = load_target_slots(
             &mut bpf,
             "INGRESS_TARGET",
@@ -517,15 +526,15 @@ impl DataPlane {
                 (2, "flowcone_frag_v4_egress_alloc"),
             ],
         )?;
-        let frag6_target = load_target_slots(
-            &mut bpf,
-            "FRAG6_TARGET",
-            &[
-                (0, "flowcone_frag_v6_ingress"),
-                (1, "flowcone_frag_v6_egress"),
-                (2, "flowcone_frag_v6_egress_alloc"),
-            ],
-        )?;
+        let mut frag6_slots = vec![
+            (0, "flowcone_frag_v6_ingress"),
+            (1, "flowcone_frag_v6_egress"),
+            (2, "flowcone_frag_v6_egress_alloc"),
+        ];
+        if arena_fragments {
+            frag6_slots.push((3, "flowcone_frag_v6_ingress_first"));
+        }
+        let frag6_target = load_target_slots(&mut bpf, "FRAG6_TARGET", &frag6_slots)?;
         let icmp_target = load_target_slots(
             &mut bpf,
             "ICMP_TARGET",
@@ -566,8 +575,7 @@ impl DataPlane {
         Ok(data_plane)
     }
 
-    /// Attaches the active dispatcher pair atomically (detaches ingress if
-    /// egress fails).
+    /// Attach both dispatchers, rolling back ingress if egress fails.
     pub(crate) fn attach(
         &mut self,
         force_new: bool,
@@ -664,9 +672,8 @@ impl DataPlane {
 
     pub(crate) fn ensure_last(&mut self, verbose: bool) -> Result<(), AttachmentError> {
         self.repair_tail(verbose).map_err(|source| {
-            // Rotation keeps the old pair on failure, but it may already have
-            // lost either direction. Re-query presence, not tail position,
-            // before permitting nft bypass to remain active.
+            // Retained links may have been removed externally. Confirm both
+            // directions before keeping the firewall exemption active.
             let pair_healthy = self
                 .pair_status()
                 .map(|(ingress, egress)| ingress.is_attached() && egress.is_attached())

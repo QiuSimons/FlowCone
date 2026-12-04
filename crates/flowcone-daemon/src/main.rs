@@ -22,8 +22,8 @@ use config::CliAction;
 use data_plane::{AttachmentError, DataPlane};
 use firewall::FirewallManager;
 use flowcone_common::{
-    BindingValue4, BindingValue6, EndpointKey4, EndpointKey6, FragKey4, FragKey6, FragValue4,
-    FragValue6, GlobalConfig,
+    EndpointKey4, EndpointKey6, FragArena4, FragArena6, FragKey4, FragKey6, GlobalConfig,
+    PortArena4, PortArena6,
 };
 use session::{LocalUdpScanner, SessionManager, SessionMaps};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -116,10 +116,13 @@ fn shrink_disabled_family_maps<'a>(loader: &mut EbpfLoader<'a>, enable_v4: bool,
     if !enable_v4 {
         for name in [
             "OUTBOUND_BINDINGS_V4",
-            "INBOUND_BINDINGS_V4",
+            "PORT_ARENA_V4",
             "FRAG_IN_V4",
             "FRAG_OUT_V4",
-            "RESERVED_V4",
+            "FRAG_ARENA_IN_V4",
+            "FRAG_ARENA_OUT_V4",
+            "FRAG_BITMAP_IN_V4",
+            "FRAG_BITMAP_OUT_V4",
             "BITMAP_EVEN_V4",
             "BITMAP_ODD_V4",
         ] {
@@ -130,10 +133,13 @@ fn shrink_disabled_family_maps<'a>(loader: &mut EbpfLoader<'a>, enable_v4: bool,
     if !enable_v6 {
         for name in [
             "OUTBOUND_BINDINGS_V6",
-            "INBOUND_BINDINGS_V6",
+            "PORT_ARENA_V6",
             "FRAG_IN_V6",
             "FRAG_OUT_V6",
-            "RESERVED_V6",
+            "FRAG_ARENA_IN_V6",
+            "FRAG_ARENA_OUT_V6",
+            "FRAG_BITMAP_IN_V6",
+            "FRAG_BITMAP_OUT_V6",
             "BITMAP_EVEN_V6",
             "BITMAP_ODD_V6",
         ] {
@@ -160,7 +166,7 @@ fn load_ebpf_object(
     loader.load(EBPF_BYTES)
 }
 
-/// Attachment recovery remains independent of the enabled address families.
+/// Dispatcher availability, independent of enabled protocol families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttachmentHealth {
     Ready,
@@ -178,7 +184,7 @@ impl AttachmentHealth {
     }
 }
 
-/// Tracks actual probes so unrelated reactor wakes cannot postpone fallback polling.
+/// Polling deadline measured from the last address probe.
 struct FallbackProbeTimer {
     last_probe: Instant,
 }
@@ -214,8 +220,7 @@ impl AppliedState {
         self.attachments.available() && self.liveness && (self.v4_enabled || self.effective_v6 != 0)
     }
 
-    /// Returns whether an unavailable pair recovered and needs its config
-    /// republished. Attachment retries are independent of the disabled modes.
+    /// Return whether dispatcher recovery requires configuration publication.
     fn record_attachment_result(
         &mut self,
         result: Result<(), AttachmentError>,
@@ -380,35 +385,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             SessionMaps {
                 config_map: take_map!(bpf, "CONFIG", Array<MapData, GlobalConfig>),
                 active_map: take_map!(bpf, "ACTIVE_CONFIG", Array<MapData, u32>),
-                ob_map4: take_map!(
-                    bpf,
-                    "OUTBOUND_BINDINGS_V4",
-                    HashMap<MapData, EndpointKey4, BindingValue4>
-                ),
-                ib_map4: take_map!(
-                    bpf,
-                    "INBOUND_BINDINGS_V4",
-                    HashMap<MapData, u16, BindingValue4>
-                ),
-                ob_map6: take_map!(
-                    bpf,
-                    "OUTBOUND_BINDINGS_V6",
-                    HashMap<MapData, EndpointKey6, BindingValue6>
-                ),
-                ib_map6: take_map!(
-                    bpf,
-                    "INBOUND_BINDINGS_V6",
-                    HashMap<MapData, u16, BindingValue6>
-                ),
-                frag_in4: take_map!(bpf, "FRAG_IN_V4", HashMap<MapData, FragKey4, FragValue4>),
-                frag_out4: take_map!(bpf, "FRAG_OUT_V4", HashMap<MapData, FragKey4, FragValue4>),
-                frag_in6: take_map!(bpf, "FRAG_IN_V6", HashMap<MapData, FragKey6, FragValue6>),
-                frag_out6: take_map!(bpf, "FRAG_OUT_V6", HashMap<MapData, FragKey6, FragValue6>),
+                ob_map4: take_map!(bpf, "OUTBOUND_BINDINGS_V4", HashMap<MapData, EndpointKey4, u64>),
+                port_arena4: take_map!(bpf, "PORT_ARENA_V4", Array<MapData, PortArena4>),
+                frag_in4: take_map!(bpf, "FRAG_IN_V4", HashMap<MapData, FragKey4, u64>),
+                frag_arena_in4: take_map!(bpf, "FRAG_ARENA_IN_V4", Array<MapData, FragArena4>),
+                frag_bitmap_in4: take_map!(bpf, "FRAG_BITMAP_IN_V4", Array<MapData, u64>),
+                frag_out4: take_map!(bpf, "FRAG_OUT_V4", HashMap<MapData, FragKey4, u64>),
+                frag_arena_out4: take_map!(bpf, "FRAG_ARENA_OUT_V4", Array<MapData, FragArena4>),
+                frag_bitmap_out4: take_map!(bpf, "FRAG_BITMAP_OUT_V4", Array<MapData, u64>),
+                ob_map6: take_map!(bpf, "OUTBOUND_BINDINGS_V6", HashMap<MapData, EndpointKey6, u64>),
+                port_arena6: take_map!(bpf, "PORT_ARENA_V6", Array<MapData, PortArena6>),
+                frag_in6: take_map!(bpf, "FRAG_IN_V6", HashMap<MapData, FragKey6, u64>),
+                frag_arena_in6: take_map!(bpf, "FRAG_ARENA_IN_V6", Array<MapData, FragArena6>),
+                frag_bitmap_in6: take_map!(bpf, "FRAG_BITMAP_IN_V6", Array<MapData, u64>),
+                frag_out6: take_map!(bpf, "FRAG_OUT_V6", HashMap<MapData, FragKey6, u64>),
+                frag_arena_out6: take_map!(bpf, "FRAG_ARENA_OUT_V6", Array<MapData, FragArena6>),
+                frag_bitmap_out6: take_map!(bpf, "FRAG_BITMAP_OUT_V6", Array<MapData, u64>),
                 events4: take_map!(bpf, "SESSION_EVENTS_V4", RingBuf<MapData>),
                 events6: take_map!(bpf, "SESSION_EVENTS_V6", RingBuf<MapData>),
                 gc_flags: take_map!(bpf, "GC_FLAGS", Array<MapData, u32>),
-                reserved4: take_map!(bpf, "RESERVED_V4", Array<MapData, u16>),
-                reserved6: take_map!(bpf, "RESERVED_V6", Array<MapData, u16>),
                 bitmap_even4: take_map!(bpf, "BITMAP_EVEN_V4", Array<MapData, u64>),
                 bitmap_odd4: take_map!(bpf, "BITMAP_ODD_V4", Array<MapData, u64>),
                 bitmap_even6: take_map!(bpf, "BITMAP_EVEN_V6", Array<MapData, u64>),
@@ -460,7 +455,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         present: start_ifindex != 0,
         attachments: AttachmentHealth::Ready,
     };
-    let mut frag_epoch: u32 = 0;
+    let mut frag_epoch4: u32 = 0;
+    let mut frag_epoch6: u32 = 0;
+    let mut clear_frag4 = false;
+    let mut clear_frag6 = false;
     let mut flush_v4 = false;
     let mut flush_v6 = false;
     let mut l2_warned = initial_l2.is_none();
@@ -762,7 +760,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 println!("flowcone: flushing stale v4 mappings");
                             }
                             flush_v4 = true;
-                            frag_epoch = frag_epoch.wrapping_add(1);
+                            frag_epoch4 = frag_epoch4.wrapping_add(1);
+                            clear_frag4 |= frag_epoch4 == 0;
                             applied.ip4 = ip4;
                             resolved_ip4 = ip4;
                             config_dirty = true;
@@ -772,7 +771,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if applied.ip4 != 0 {
                             println!("flowcone: WAN interface lost IPv4");
                             flush_v4 = true;
-                            frag_epoch = frag_epoch.wrapping_add(1);
+                            frag_epoch4 = frag_epoch4.wrapping_add(1);
+                            clear_frag4 |= frag_epoch4 == 0;
                             applied.ip4 = 0;
                             resolved_ip4 = 0;
                             config_dirty = true;
@@ -799,7 +799,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 println!("flowcone: flushing stale v6 mappings");
                             }
                             flush_v6 = true;
-                            frag_epoch = frag_epoch.wrapping_add(1);
+                            frag_epoch6 = frag_epoch6.wrapping_add(1);
+                            clear_frag6 |= frag_epoch6 == 0;
                             applied.ip6 = ip6;
                             resolved_ip6 = ip6;
                             config_dirty = true;
@@ -809,7 +810,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if applied.ip6 != [0u8; 16] {
                             println!("flowcone: WAN interface lost IPv6");
                             flush_v6 = true;
-                            frag_epoch = frag_epoch.wrapping_add(1);
+                            frag_epoch6 = frag_epoch6.wrapping_add(1);
+                            clear_frag6 |= frag_epoch6 == 0;
                             applied.ip6 = [0u8; 16];
                             resolved_ip6 = [0u8; 16];
                             config_dirty = true;
@@ -868,8 +870,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config_dirty |= recovered;
             }
 
-            // A netlink event or firewall retry must not republish enabled
-            // modes while either dispatcher is still missing.
+            // Enable translation only when both dispatchers are attached.
             if config_dirty && applied.attachments.available() {
                 let is_v6_masq =
                     if config.enable_v6 && resolved_ip6 != [0u8; 16] && applied.l2_known {
@@ -935,20 +936,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         enabled_v4: if active_v4 { 1 } else { 0 },
                         enabled_v6: effective_v6,
                         flowcone_mark: config.flowcone_mark,
-                        frag_epoch,
+                        frag_epoch4,
+                        frag_epoch6,
                         timeout_sec: config.timeout_sec as u32,
                     };
-                    let clear_frag = frag_epoch == 0;
                     let had_v4_flush = flush_v4;
                     let had_v6_flush = flush_v6;
                     let guards_ready = !config.manage_nft
                         || !(had_v4_flush || had_v6_flush)
                         || firewall_mgr.suspend_liveness(had_v4_flush, had_v6_flush);
                     let set_ok = guards_ready
-                        && session_mgr.apply_config(g_cfg, had_v4_flush, had_v6_flush, clear_frag);
+                        && session_mgr.apply_config(
+                            g_cfg,
+                            had_v4_flush,
+                            had_v6_flush,
+                            clear_frag4,
+                            clear_frag6,
+                        );
                     if set_ok {
                         flush_v4 = false;
                         flush_v6 = false;
+                        clear_frag4 = false;
+                        clear_frag6 = false;
                     }
 
                     if !set_ok {
@@ -1023,8 +1032,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 || session_mgr.disable_fail_open(),
             );
-            // A plain netlink probe need not dirty unchanged addresses. Force
-            // config publication after recovery even when both modes are off.
+            // Republish configuration after dispatcher recovery.
             if recovered {
                 retry_deadline = Some(Instant::now());
             }
