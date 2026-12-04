@@ -1155,16 +1155,13 @@ pub fn flowcone_frag_v6_ingress_first(ctx: TcContext) -> i32 {
     if cfg.enabled_v6 == 0 {
         return TC_ACT_UNSPEC;
     }
-    let ip_rel = (packed & 0xffff) as usize;
-    let udp_rel = ((packed >> 16) & 0xffff) as usize;
-    let frag_rel = ((packed >> 32) & 0xffff) as usize;
-    // Keep offsets below the verifier's packet-access ceiling.
-    if ip_rel > 0x7fff
-        || frag_rel > 0x7fff
-        || udp_rel > 0x7fff
-        || frag_rel < ip_rel + 40
-        || udp_rel < frag_rel + 8
-    {
+    if packed & 0x800080008000 != 0 {
+        return TC_ACT_SHOT;
+    }
+    let ip_rel = core::hint::black_box((packed & 0xffff) as usize) & 0x7fff;
+    let udp_rel = core::hint::black_box(((packed >> 16) & 0xffff) as usize) & 0x7fff;
+    let frag_rel = core::hint::black_box(((packed >> 32) & 0xffff) as usize) & 0x7fff;
+    if frag_rel < ip_rel + 40 || udp_rel < frag_rel + 8 {
         return TC_ACT_SHOT;
     }
     let mut data = ctx.data();
@@ -1199,6 +1196,9 @@ pub fn flowcone_frag_v6_ingress_first(ctx: TcContext) -> i32 {
     );
     let now = now_sec();
     if !ensure_linear(&ctx, &mut data, &mut data_end, udp_rel + 8) {
+        return TC_ACT_UNSPEC;
+    }
+    if data + ip_rel + 40 > data_end {
         return TC_ACT_UNSPEC;
     }
     let ip_off = data + ip_rel;
