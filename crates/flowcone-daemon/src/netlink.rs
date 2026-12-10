@@ -399,11 +399,15 @@ fn l2_len_for_arp_type(dev_type: u16) -> Option<u32> {
     }
 }
 
-pub(crate) fn get_iface_l2_len(ifname: &str) -> Option<u32> {
+/// Reads the ARPHRD type so callers can report why a link is unsupported.
+pub(crate) fn get_iface_arp_type(ifname: &str) -> Option<u16> {
     let type_path = format!("/sys/class/net/{}/type", ifname);
     let content = std::fs::read_to_string(type_path).ok()?;
-    let dev_type = content.trim().parse::<u16>().ok()?;
-    l2_len_for_arp_type(dev_type)
+    content.trim().parse::<u16>().ok()
+}
+
+pub(crate) fn get_iface_l2_len(ifname: &str) -> Option<u32> {
+    l2_len_for_arp_type(get_iface_arp_type(ifname)?)
 }
 
 /// rtnetlink multicast groups: link state and IPv4/IPv6 address changes.

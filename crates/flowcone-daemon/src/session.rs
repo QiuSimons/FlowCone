@@ -1169,7 +1169,11 @@ impl SessionManager {
         } else if family > 6 {
             seen.saturating_add(FRAG_TIMEOUT_SEC)
         } else {
-            deadline(header, seen, state, timeout, now).expect("non-free slot")
+            // A free slot has no deadline; the check above excludes it.
+            match deadline(header, seen, state, timeout, now) {
+                Some(d) => d,
+                None => return Ok(None),
+            }
         };
         Ok(Some((
             request(
