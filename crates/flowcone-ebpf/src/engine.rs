@@ -1071,9 +1071,19 @@ macro_rules! impl_alloc_port {
         }
 
         fn $scan_name(index: u32, raw: *mut core::ffi::c_void) -> i64 {
-            // Derive the word from the callback index to limit verifier state growth.
             let scan = unsafe { &mut *raw.cast::<PortScan<'_, $wan_arg_ty, $val_ty>>() };
-            let off = (scan.off + (index >> 1) * scan.stride) % scan.span;
+            let off = if $epoch_index == ALLOC_RETRY_EPOCH_V4_INDEX {
+                // Walk adjacent words to avoid division in sparse IPv4 pools.
+                // Both offsets are below span, so one subtraction suffices.
+                let off = scan.off + (index >> 1);
+                if off >= scan.span {
+                    off - scan.span
+                } else {
+                    off
+                }
+            } else {
+                (scan.off + (index >> 1) * scan.stride) % scan.span
+            };
             let slot = scan.start_slot + off;
             let even = if index & 1 == 0 {
                 scan.want_even

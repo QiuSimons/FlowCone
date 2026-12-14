@@ -493,8 +493,7 @@ fn ingress_v4(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
         }
         return TC_ACT_UNSPEC;
     }
-    // Check fragmentation before tot_len < ihl + 8 so 1..=7-byte trailing
-    // fragments still tail-call.
+    // Tail fragments can be shorter than a UDP header; classify them first.
     if (frag_off & 0x3fff) != 0 {
         unsafe {
             FRAG_TARGET.tail_call(ctx, TARGET_INGRESS);
@@ -857,8 +856,7 @@ fn egress_v4(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
     if src_ip == cfg.wan_ip4 || !flowcone_common::is_private_ipv4(src_ip) {
         return TC_ACT_UNSPEC;
     }
-    // Check fragmentation before tot_len < ihl + 8 so 1..=7-byte trailing
-    // fragments never leak LAN IP.
+    // Tail fragments can be shorter than a UDP header; classify them first.
     if (frag_off & 0x3fff) != 0 {
         unsafe {
             FRAG_TARGET.tail_call(ctx, TARGET_EGRESS);

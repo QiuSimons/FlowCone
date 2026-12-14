@@ -288,8 +288,7 @@ impl LocalUdpScanner {
             .then_some(ports)
     }
 
-    /// Parses local UDP service ports from `NETLINK_INET_DIAG` with procfs
-    /// fallback into `out`.
+    /// Collect local UDP ports via INET_DIAG, falling back to procfs.
     pub fn scan_local_udp_ports_into(
         &mut self,
         family: u8,
@@ -684,6 +683,7 @@ pub struct SessionManager {
     batch_requests: Vec<GcRequest>,
     selected_requests: Vec<GcRequest>,
     recovery_cursor: Option<usize>,
+    fragment_expiry: Option<u32>,
     flush_cursors: [u32; 6],
     pub flush_yielded: bool,
     lost_notifications: bool,
@@ -883,6 +883,7 @@ impl SessionManager {
             batch_requests: Vec::new(),
             selected_requests: Vec::new(),
             recovery_cursor: None,
+            fragment_expiry: None,
             flush_cursors: [0; 6],
             flush_yielded: false,
             lost_notifications: false,
@@ -1171,7 +1172,6 @@ impl SessionManager {
         } else if family > 6 {
             seen.saturating_add(FRAG_TIMEOUT_SEC)
         } else {
-            // A free slot has no deadline; the check above excludes it.
             match deadline(header, seen, state, timeout, now) {
                 Some(d) => d,
                 None => return Ok(None),
@@ -1229,6 +1229,10 @@ impl SessionManager {
             {
                 if d < now {
                     self.enqueue(r);
+                } else if family > 6 {
+                    // A pressure scan must revisit live fragments at expiry,
+                    // rather than requiring the next packet to trigger GC.
+                    self.fragment_expiry = Some(self.fragment_expiry.map_or(d, |old| old.min(d)));
                 } else if family == 4 {
                     let key = EndpointKey4 {
                         ip: u32::from_ne_bytes(r.ip[..4].try_into().unwrap()),
@@ -1340,9 +1344,12 @@ impl SessionManager {
     }
     fn prepare_gc(&mut self, now: u32, timeout: u32) {
         if self.recovery_cursor.is_none()
-            && (self.gc_flags.get(&0, 0).unwrap_or(1) != 0 || self.lost_notifications)
+            && (self.gc_flags.get(&0, 0).unwrap_or(1) != 0
+                || self.lost_notifications
+                || self.fragment_expiry.is_some_and(|d| d < now))
         {
             self.recovery_cursor = Some(0);
+            self.fragment_expiry = None;
             self.lost_notifications = false;
             let _ = self.gc_flags.set(0, &0, 0);
         }
@@ -1429,6 +1436,11 @@ impl SessionManager {
                 deadline.max(now),
                 key,
                 fresh.external_port,
+            );
+        } else if request.family > 6 {
+            self.fragment_expiry = Some(
+                self.fragment_expiry
+                    .map_or(deadline, |old| old.min(deadline)),
             );
         }
     }
@@ -1568,6 +1580,7 @@ impl SessionManager {
         [
             self.heap4.peek().map(|Reverse((d, ..))| *d),
             self.heap6.peek().map(|Reverse((d, ..))| *d),
+            self.fragment_expiry,
         ]
         .into_iter()
         .flatten()
@@ -1581,6 +1594,7 @@ impl SessionManager {
             && self.gc_work.quarantine.is_empty()
             && self.gc_work.ready.is_empty()
             && self.recovery_cursor.is_none()
+            && self.fragment_expiry.is_none()
             && !self.lost_notifications
     }
     fn wait_for_config_readers(&mut self) -> bool {
