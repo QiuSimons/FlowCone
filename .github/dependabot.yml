@@ -17,6 +17,8 @@ updates:
       prefix: "chore"
       include: "scope"
     versioning-strategy: increase
+    allow:
+      - dependency-type: all
     open-pull-requests-limit: 10
     groups:
       rust-dependencies:
@@ -31,6 +33,8 @@ updates:
       prefix: "chore"
       include: "scope"
     versioning-strategy: increase
+    allow:
+      - dependency-type: all
     open-pull-requests-limit: 10
     groups:
       ebpf-dependencies:
