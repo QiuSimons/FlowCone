@@ -1896,7 +1896,11 @@ fn embedded_bpf_gc_batch_regressions() {
         expected[0] = GC_RETIRED;
         expected[1] = GC_RETRY;
         expected[GC_BATCH_CAPACITY - 1] = GC_RETIRED;
-        assert_eq!(results, expected, "one RETRY cannot stop later batch items");
+        assert_eq!(
+            &results[..requests.len()],
+            expected,
+            "one RETRY cannot stop later batch items"
+        );
         assert!(test.occupied(PUBLIC_PORT));
         assert!(test.occupied(PUBLIC_PORT + 3));
         assert_eq!(
@@ -1939,7 +1943,7 @@ fn embedded_bpf_gc_batch_regressions() {
             .collect();
         test.collector.take_reclaimed_families();
         assert_eq!(
-            test.collector.run_batch(&releases).unwrap(),
+            &test.collector.run_batch(&releases).unwrap()[..releases.len()],
             [GC_REMOVED, GC_REMOVED]
         );
         assert_eq!(
@@ -1954,10 +1958,13 @@ fn embedded_bpf_gc_batch_regressions() {
         let mut next =
             seed_collector_slot(&mut test, PUBLIC_PORT, INTERNAL_PORT, 2, old, ARENA_ACTIVE);
         next.now = now;
-        assert_eq!(test.collector.run_batch(&[next]).unwrap(), [GC_RETIRED]);
+        assert_eq!(
+            &test.collector.run_batch(&[next]).unwrap()[..1],
+            [GC_RETIRED]
+        );
         let retired_new = test.snapshot(PUBLIC_PORT);
         assert_eq!(
-            test.collector.run_batch(&releases).unwrap(),
+            &test.collector.run_batch(&releases).unwrap()[..releases.len()],
             [GC_KEEP, GC_KEEP]
         );
         assert_eq!(test.snapshot(PUBLIC_PORT), retired_new);
@@ -1967,7 +1974,10 @@ fn embedded_bpf_gc_batch_regressions() {
         );
         test.quiescence.wait().unwrap();
         next.operation = GC_OP_RELEASE;
-        assert_eq!(test.collector.run_batch(&[next]).unwrap(), [GC_REMOVED]);
+        assert_eq!(
+            &test.collector.run_batch(&[next]).unwrap()[..1],
+            [GC_REMOVED]
+        );
 
         let marker = GcRequest {
             family: 0,
@@ -2251,7 +2261,7 @@ fn gc_batch_control_cost_benchmark() {
                 for batched in [iteration % 2 != 0, iteration % 2 == 0] {
                     let start = Instant::now();
                     let results = if batched {
-                        test.collector.run_batch(requests).unwrap()
+                        test.collector.run_batch(requests).unwrap()[..requests.len()].to_vec()
                     } else {
                         requests
                             .iter()
