@@ -91,7 +91,10 @@ define Build/Prepare
 	echo "Using local source tree at $(FLOWCONE_LOCAL_DIR)..."
 	$(CP) $(FLOWCONE_LOCAL_DIR)/Cargo.toml $(PKG_BUILD_DIR)/
 	$(CP) $(FLOWCONE_LOCAL_DIR)/Cargo.lock $(PKG_BUILD_DIR)/
-	$(CP) $(FLOWCONE_LOCAL_DIR)/crates $(PKG_BUILD_DIR)/
+	# Local trees can contain gigabytes of nested Rust build artifacts.
+	tar -C "$(FLOWCONE_LOCAL_DIR)" --exclude='*/target' -cf "$(PKG_BUILD_DIR)/.flowcone-source.tar" crates
+	tar -C "$(PKG_BUILD_DIR)" -xf "$(PKG_BUILD_DIR)/.flowcone-source.tar"
+	rm -f "$(PKG_BUILD_DIR)/.flowcone-source.tar"
 	$(CP) $(FLOWCONE_LOCAL_DIR)/LICENSE $(PKG_BUILD_DIR)/ 2>/dev/null || true
 endef
 endif
