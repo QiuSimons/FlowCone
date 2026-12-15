@@ -53,11 +53,11 @@ mod tests {
     #[test]
     #[ignore = "requires readable native kernel BTF"]
     fn native_btf_loads_through_custom_and_discovery_paths() {
-        assert!(
-            load_custom_btf(Some("/sys/kernel/btf/vmlinux"))
-                .unwrap()
-                .is_some()
-        );
+        let path = DETACHED_BTF_CANDIDATES
+            .iter()
+            .find(|path| Path::new(path).is_file())
+            .expect("requires readable native kernel BTF");
+        assert!(load_custom_btf(Some(path)).unwrap().is_some());
         load_kernel_btf_with(&|bytes| Btf::parse(bytes, Endianness::default())).unwrap();
     }
 }
