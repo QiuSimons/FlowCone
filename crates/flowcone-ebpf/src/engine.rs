@@ -335,7 +335,7 @@ pub fn fixup_l3_id_v4(ctx: &TcContext, ip_rel: usize, old_id: u16, new_id: u16) 
         .is_ok()
 }
 
-/// Replace an IPv6 pseudo-header delta on kernels with and without BPF_F_IPV6.
+/// Update an IPv6 pseudo-header checksum across old and new kernel helpers.
 #[inline(always)]
 pub fn replace_ipv6_pseudo_csum(ctx: &TcContext, offset: usize, diff: u32, flags: u64) -> bool {
     match ctx.skb.l4_csum_replace(
@@ -346,7 +346,7 @@ pub fn replace_ipv6_pseudo_csum(ctx: &TcContext, offset: usize, diff: u32, flags
     ) {
         Ok(()) => true,
         Err(-22) => {
-            // Older kernels reject the new flag before modifying the packet.
+            // Linux 6.12 rejects BPF_F_IPV6 without changing the checksum.
             if ctx
                 .skb
                 .l4_csum_replace(offset, 0, diff as u64, flags | BPF_F_PSEUDO_HDR)
@@ -354,8 +354,7 @@ pub fn replace_ipv6_pseudo_csum(ctx: &TcContext, offset: usize, diff: u32, flags
             {
                 return false;
             }
-            // Undo the legacy helper's CHECKSUM_COMPLETE subtraction.
-            // Other checksum states return ENOTSUPP without changing the skb.
+            // The legacy helper adjusts CHECKSUM_COMPLETE as if this were IPv4.
             unsafe {
                 aya_ebpf::helpers::bpf_csum_update(ctx.as_ptr().cast(), diff);
             }
