@@ -27,9 +27,37 @@ pub(crate) const SET_DEFS_FILE: &str = "/etc/nftables.d/flowcone.nft";
 pub(crate) const FLOWCONE_TAG_START: &str = "# --- flowcone start ---";
 pub(crate) const FLOWCONE_TAG_END: &str = "# --- flowcone end ---";
 
+// Only a literal protocol match before this flow action restricts the packet.
+fn tcp_guarded(mut words: &[String]) -> bool {
+    while let [key, rest @ ..] = words {
+        let next = rest.first().map(String::as_str);
+        match (key.as_str(), next) {
+            ("meta", Some("l4proto")) => {
+                let rhs = &rest[1..];
+                let rhs = if rhs.first().is_some_and(|v| v == "==") {
+                    &rhs[1..]
+                } else {
+                    rhs
+                };
+                return rhs.first().is_some_and(|v| v == "tcp" || v == "6");
+            }
+            ("ct", Some("state" | "direction")) | ("meta", Some("nfproto")) if rest.len() >= 2 => {
+                words = &rest[2..];
+            }
+            ("iifname" | "oifname", Some(value)) if value.starts_with('"') => words = &rest[1..],
+            ("counter", Some("packets")) if rest.len() >= 4 && rest[2] == "bytes" => {
+                words = &rest[4..];
+            }
+            ("counter", _) => words = rest,
+            _ => return false,
+        }
+    }
+    false
+}
+
 // nft scopes flowtable names to their parent table. A single unguarded
 // insertion can send UDP past both TC hooks.
-fn hardware_offloads_device(text: &str, iface: &str) -> bool {
+fn unsafe_hardware_flowtable(text: &str, matches_wan: impl Fn(&str) -> bool) -> bool {
     text.split("\ntable ").any(|table| {
         let mut hardware = Vec::new();
         let mut tcp_only = std::collections::HashMap::new();
@@ -51,7 +79,11 @@ fn hardware_offloads_device(text: &str, iface: &str) -> bool {
                 }
                 Some("}") => current = None,
                 Some("devices") if current.is_some() => {
-                    device |= words.iter().skip(2).any(|w| w.trim_matches('"') == iface);
+                    device |= words
+                        .iter()
+                        .skip(1)
+                        .filter(|w| !matches!(w.as_str(), "{" | "}" | "," | ";" | "="))
+                        .any(|w| matches_wan(w));
                 }
                 Some("flags") if current.is_some() => {
                     offload |= words.iter().skip(1).any(|w| w == "offload");
@@ -71,8 +103,8 @@ fn hardware_offloads_device(text: &str, iface: &str) -> bool {
                             unknown = true;
                             continue;
                         };
-                        let tcp = i >= 3 && words[..3] == ["meta", "l4proto", "tcp"];
-                        *tcp_only.entry(target.to_owned()).or_insert(true) &= tcp;
+                        *tcp_only.entry(target.to_owned()).or_insert(true) &=
+                            tcp_guarded(&words[..i]);
                     }
                 }
             }
@@ -89,8 +121,44 @@ fn hardware_offloads_device(text: &str, iface: &str) -> bool {
     })
 }
 
+// fw4 can list the ports below a bridge or VLAN instead of the WAN itself.
+fn wan_devices(root: &Path, iface: &str) -> std::io::Result<Vec<String>> {
+    let mut devices = vec![iface.to_owned()];
+    let mut i = 0;
+    while i < devices.len() {
+        for entry in fs::read_dir(root.join(&devices[i]))? {
+            let name = entry?.file_name();
+            if let Some(lower) = name.to_str().and_then(|s| s.strip_prefix("lower_"))
+                && !devices.iter().any(|dev| dev == lower)
+            {
+                devices.push(lower.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(devices)
+}
+
 pub(crate) fn hardware_offloads_wan(iface: &str) -> Option<bool> {
-    nft_output(&["-t", "list", "ruleset"]).map(|text| hardware_offloads_device(&text, iface))
+    let text = nft_output(&["-t", "list", "ruleset"])?;
+    if !text.contains("offload") {
+        return Some(false);
+    }
+    let devices = wan_devices(Path::new("/sys/class/net"), iface);
+    Some(unsafe_hardware_flowtable(&text, |pattern| {
+        devices.as_ref().map_or(true, |names| {
+            names
+                .iter()
+                .any(|name| discovery::iface_matches(pattern, name) != Some(false))
+        })
+    }))
+}
+
+#[cfg(test)]
+fn hardware_offloads_device(text: &str, iface: &str) -> bool {
+    unsafe_hardware_flowtable(text, |pattern| {
+        discovery::iface_matches(pattern, iface) != Some(false)
+    })
 }
 
 #[cfg(test)]
