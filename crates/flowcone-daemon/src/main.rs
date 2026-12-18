@@ -1255,7 +1255,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let wan_eligible = if config.manage_nft && applied.l2_known {
                         match resume.map(|r| r.wan_eligible) {
                             Some(eligible) => eligible,
-                            None => match firewall::hardware_offloads_wan(&config.iface) {
+                            None => match firewall::prepare_hardware_offload_wan(&config.iface) {
                                 Some(false) => {
                                     offload_warned = false;
                                     true
@@ -1263,7 +1263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Some(true) => {
                                     if !offload_warned {
                                         eprintln!(
-                                            "flowcone: cannot confirm TCP-only hardware offload on {}, suspending UDP translation; restrict flow add to TCP or disable hardware offload",
+                                            "flowcone: unsupported hardware offload on {}, suspending UDP translation; adjust hardware offload rules or disable hardware offload",
                                             config.iface
                                         );
                                         offload_warned = true;
