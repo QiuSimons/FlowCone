@@ -28,6 +28,31 @@ pub(crate) const FLOWCONE_TAG_START: &str = "# --- flowcone start ---";
 pub(crate) const FLOWCONE_TAG_END: &str = "# --- flowcone end ---";
 
 // Only a literal protocol match before this flow action restricts the packet.
+fn skip_values(words: &[String], allowed: &[&str]) -> Option<usize> {
+    let mut index = usize::from(words.first().is_some_and(|word| word == "!="));
+    let braced = words.get(index).is_some_and(|word| word == "{");
+    if braced {
+        index += 1;
+    }
+    let mut count = 0;
+    loop {
+        if !allowed.contains(&words.get(index)?.as_str()) {
+            return None;
+        }
+        index += 1;
+        count += 1;
+        if words.get(index).is_some_and(|word| word == ",") {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if count == 0 || braced && !words.get(index).is_some_and(|word| word == "}") {
+        return None;
+    }
+    Some(index + usize::from(braced))
+}
+
 fn tcp_guarded(mut words: &[String]) -> bool {
     while let [key, rest @ ..] = words {
         let next = rest.first().map(String::as_str);
@@ -41,8 +66,22 @@ fn tcp_guarded(mut words: &[String]) -> bool {
                 };
                 return rhs.first().is_some_and(|v| v == "tcp" || v == "6");
             }
-            ("ct", Some("state" | "direction")) | ("meta", Some("nfproto")) if rest.len() >= 2 => {
-                words = &rest[2..];
+            ("ct", Some("state")) => {
+                let Some(skip) =
+                    skip_values(&rest[1..], &["invalid", "established", "related", "new"])
+                else {
+                    return false;
+                };
+                words = &rest[1 + skip..];
+            }
+            ("ct", Some("direction")) if rest.len() >= 2 => words = &rest[2..],
+            ("meta", Some("nfproto")) => {
+                let Some(skip) =
+                    skip_values(&rest[1..], &["ipv4", "ipv6", "arp", "bridge", "netdev"])
+                else {
+                    return false;
+                };
+                words = &rest[1 + skip..];
             }
             ("iifname" | "oifname", Some(value)) if value.starts_with('"') => words = &rest[1..],
             ("counter", Some("packets")) if rest.len() >= 4 && rest[2] == "bytes" => {
@@ -128,10 +167,12 @@ fn wan_devices(root: &Path, iface: &str) -> std::io::Result<Vec<String>> {
     while i < devices.len() {
         for entry in fs::read_dir(root.join(&devices[i]))? {
             let name = entry?.file_name();
-            if let Some(lower) = name.to_str().and_then(|s| s.strip_prefix("lower_"))
-                && !devices.iter().any(|dev| dev == lower)
+            if let Some(link) = name.to_str().and_then(|name| {
+                name.strip_prefix("lower_")
+                    .or_else(|| name.strip_prefix("upper_"))
+            }) && !devices.iter().any(|dev| dev == link)
             {
-                devices.push(lower.to_owned());
+                devices.push(link.to_owned());
             }
         }
         i += 1;
@@ -385,34 +426,31 @@ fn hardware_split_script(handle: u64, attributes: &[String]) -> String {
 
 /// Narrow OpenWrt's standard mixed hardware rule to TCP when FlowCone can
 /// safely own it. Restores the stock rule on shutdown. No files are changed.
-pub(crate) fn prepare_hardware_offload_wan(iface: &str) -> Option<bool> {
-    let text = nft_ruleset_text()?;
+pub(crate) fn prepare_hardware_offload_wan(iface: &str) -> Result<Option<bool>, String> {
+    let Some(text) = nft_ruleset_text() else {
+        return Ok(None);
+    };
     let Ok(devices) = wan_devices(Path::new("/sys/class/net"), iface) else {
-        return hardware_offloads_wan(iface);
+        return Ok(hardware_offloads_wan(iface));
     };
     let scan = scan_fw4_offload(&text);
     match plan_hardware_offload(&scan, &devices) {
-        HardwarePlan::AlreadySplit => hardware_offloads_wan(iface),
+        HardwarePlan::AlreadySplit => Ok(hardware_offloads_wan(iface)),
         HardwarePlan::Rewrite { handle } => {
             let Some(ft) = scan.ft.as_ref() else {
-                return hardware_offloads_wan(iface);
+                return Ok(hardware_offloads_wan(iface));
             };
             match nft_apply(&hardware_split_script(handle, &ft.attributes)) {
                 Ok(()) => {
                     println!(
                         "flowcone: hardware offload on {iface}: TCP stays offloaded, UDP uses FlowCone"
                     );
-                    hardware_offloads_wan(iface)
+                    Ok(hardware_offloads_wan(iface))
                 }
-                Err(e) => {
-                    eprintln!(
-                        "flowcone: warning: could not keep TCP on hardware offload without UDP on {iface}: {e}"
-                    );
-                    Some(true)
-                }
+                Err(e) => Err(e),
             }
         }
-        HardwarePlan::NotApplicable | HardwarePlan::Unsupported => hardware_offloads_wan(iface),
+        HardwarePlan::NotApplicable | HardwarePlan::Unsupported => Ok(hardware_offloads_wan(iface)),
     }
 }
 
@@ -458,6 +496,49 @@ flowtable wan {
 
 pub(crate) fn has_table_inet_fw4() -> bool {
     nft_table_exists("inet", "fw4")
+}
+
+#[cfg(test)]
+#[test]
+fn test_wan_devices_follow_vlan_and_bridge_links() {
+    let root = std::env::temp_dir().join(format!("flowcone-wan-links-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for name in ["wan", "wan.2", "eth0"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join("wan/upper_wan.2"), []).unwrap();
+    fs::write(root.join("wan/lower_eth0"), []).unwrap();
+    fs::write(root.join("wan.2/lower_wan"), []).unwrap();
+    let devices = wan_devices(&root, "wan").unwrap();
+    assert_eq!(devices.len(), 3);
+    assert!(devices.iter().any(|device| device == "wan.2"));
+    assert!(devices.iter().any(|device| device == "eth0"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn test_tcp_guard_accepts_established_related_lists() {
+    for rule in [
+        "ct state established,related meta l4proto tcp flow add @ft",
+        "ct state { established, related } meta nfproto ipv4 meta l4proto tcp flow add @ft",
+        "ct state established,related meta l4proto 6 flow offload @ft",
+    ] {
+        let text = format!(
+            "flowtable ft {{\n devices = {{ wan }}\n flags offload\n}}\nchain forward {{\n{rule} # handle 1\n}}"
+        );
+        assert!(!hardware_offloads_device(&text, "wan"), "{rule}");
+    }
+    for rule in [
+        "ct state established,related meta l4proto != tcp flow add @ft",
+        "ct state established,unknown meta l4proto tcp flow add @ft",
+        "ct state established,related flow add @ft meta l4proto tcp",
+    ] {
+        let text = format!(
+            "flowtable ft {{\n devices = {{ wan }}\n flags offload\n}}\nchain forward {{\n{rule} # handle 1\n}}"
+        );
+        assert!(hardware_offloads_device(&text, "wan"), "{rule}");
+    }
 }
 
 /// Strip `comment "..."` literals and unquoted `# ...` tail comments so rule
