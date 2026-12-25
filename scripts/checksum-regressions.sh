@@ -9,14 +9,7 @@ set -- kernel_probe::tests::ipv6_checksum_helper_probe \
     data_plane::game_gc_tests::embedded_bpf_game_udp_gc_regressions \
     data_plane::game_gc_tests::packet_paths::marks_and_bypass_preserve_packet_ownership
 
-# libtest returns success for an exact filter matching zero tests.
-inventory=$("$binary" --list --ignored --format terse)
-for name do
-    if ! printf '%s\n' "$inventory" | grep -Fxq "$name: test"; then
-        echo "missing ignored test: $name" >&2
-        exit 1
-    fi
-done
+sh "$(dirname "$0")/check-ignored.sh" "$binary" "$@"
 
 exec unshare -nm --propagation private sh -eu -s -- "$binary" "$@" <<'ISOLATED'
 binary=$1
