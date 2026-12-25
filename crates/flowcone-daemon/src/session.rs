@@ -461,12 +461,23 @@ impl GcWorkQueue {
         }
     }
 
-    fn retain(&mut self, request: &GcRequest) {
-        // Configuration retries may retain different operations for one token.
-        *self
-            .pending
-            .entry((request.family, request.token))
-            .or_default() += 1;
+    // Failed configuration flushes may revisit a slot before GC drains it.
+    // Only inspect the destination queue on a collision in this failure path.
+    // The same token can require a different operation or grace period.
+    fn retain<'a>(
+        pending: &mut IdentityMap<(u32, u64), usize>,
+        request: &GcRequest,
+        mut stage: impl Iterator<Item = &'a GcRequest>,
+    ) -> bool {
+        let key = (request.family, request.token);
+        let count = pending.entry(key).or_default();
+        if *count != 0
+            && stage.any(|r| (r.family, r.token) == key && r.operation == request.operation)
+        {
+            return false;
+        }
+        *count += 1;
+        true
     }
 
     fn complete(&mut self, request: &GcRequest) {
@@ -480,21 +491,24 @@ impl GcWorkQueue {
     }
 
     fn retain_stage_a(&mut self, request: GcRequest) {
-        self.retain(&request);
-        self.stage_a.push_back(request);
+        if Self::retain(&mut self.pending, &request, self.stage_a.iter()) {
+            self.stage_a.push_back(request);
+        }
     }
 
     fn retain_quarantine(&mut self, requests: &mut Vec<GcRequest>) {
         for request in requests.drain(..) {
-            self.retain(&request);
-            self.quarantine.push(request);
+            if Self::retain(&mut self.pending, &request, self.quarantine.iter()) {
+                self.quarantine.push(request);
+            }
         }
     }
 
     fn retain_ready(&mut self, requests: impl IntoIterator<Item = GcRequest>) {
         for request in requests {
-            self.retain(&request);
-            self.ready.push_back(request);
+            if Self::retain(&mut self.pending, &request, self.ready.iter()) {
+                self.ready.push_back(request);
+            }
         }
     }
 }
@@ -579,6 +593,34 @@ mod gc_work_tests {
         assert_index(&work);
         assert_eq!(work.stage_a.len(), 4);
         assert_eq!(work.stage_a.front().unwrap().operation, GC_OP_RECOVER);
+    }
+
+    #[test]
+    fn repeated_flush_failures_retain_only_distinct_work() {
+        let mut work = GcWorkQueue::default();
+        let retire = request(1000, 1, ARENA_ACTIVE);
+        let mut release = request(1002, 1, ARENA_RETIRED);
+        release.operation = GC_OP_RELEASE;
+        for now in 1..=128 {
+            work.retain_stage_a(GcRequest { now, ..retire });
+            let mut waiting = vec![request(1001, 1, ARENA_RETIRED)];
+            work.retain_quarantine(&mut waiting);
+            assert!(waiting.is_empty());
+            work.retain_ready([release]);
+        }
+        assert_index(&work);
+        assert_eq!(
+            (work.stage_a.len(), work.quarantine.len(), work.ready.len()),
+            (1, 1, 1)
+        );
+        // The same index in another family or generation is independent.
+        work.retain_stage_a(GcRequest {
+            family: 6,
+            ..retire
+        });
+        work.retain_stage_a(request(1000, 2, ARENA_ACTIVE));
+        assert_eq!(work.stage_a.len(), 3);
+        assert_index(&work);
     }
 
     #[test]
