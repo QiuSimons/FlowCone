@@ -129,7 +129,7 @@ impl FirewallManager {
                 cleanup_obsolete_generic_sets(&generic_tables, &self.generic_tables);
                 eprintln!("flowcone: error: fw4 firewall sync failed");
             }
-            if verbose {
+            if ok && verbose {
                 println!(
                     "flowcone: synced inet fw4 rules (iface {}, v4={}, v6={}, masq6={}, mark {:#x})",
                     iface, enable_v4, enable_v6, is_v6_masq, mark
@@ -212,7 +212,7 @@ impl FirewallManager {
             eprintln!("flowcone: error: Linux firewall rule sync failed");
         }
 
-        if verbose {
+        if ok && verbose {
             println!(
                 "flowcone: synced Linux firewall rules (iface {}, v4={}, v6={}, srcnat chains={}, forward chains={})",
                 iface,
@@ -332,14 +332,15 @@ impl FirewallManager {
         }
     }
 
-    pub(crate) fn liveness_supported(&self, enable_v4: bool, enable_v6: bool) -> bool {
+    /// Decide from the committed rules, not a second table lookup. If a reload
+    /// removed the table, the first refresh must fail so the reactor retries.
+    pub(crate) fn needs_liveness(&self, enable_v4: bool, enable_v6: bool) -> bool {
         if !enable_v4 && !enable_v6 {
             return false;
         }
         match self.last_layer {
-            1 | 2 => has_table_inet_fw4(),
-            3 => generic_liveness_supported(&self.generic_tables),
-            4 => nft_table_exists("inet", "flowcone"),
+            1 | 2 | 4 => true,
+            3 => !self.generic_tables.is_empty(),
             _ => false,
         }
     }
@@ -373,6 +374,35 @@ impl FirewallManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an empty isolated network namespace with nft and CAP_NET_ADMIN"]
+    fn lost_table_after_sync_requires_refresh_and_resync() {
+        assert!(nft_ruleset_text().unwrap().trim().is_empty());
+        let mut manager = FirewallManager::new();
+        let cfg = FirewallConfig {
+            iface: "fc-test",
+            enable_v4: true,
+            enable_v6: true,
+            is_v6_masq: false,
+            mark: flowcone_common::DEFAULT_FLOWCONE_MARK,
+            bypass_mask: 0,
+            bypass_val: 0,
+            verbose: false,
+        };
+        assert!(manager.sync_rules(&cfg));
+        nft_apply("delete table inet flowcone\n").unwrap();
+        // Only an attempted refresh can trigger the reactor's resync timer.
+        assert!(manager.needs_liveness(true, true));
+        assert!(!manager.refresh_liveness(true, true, false, false));
+        assert!(manager.sync_rules(&cfg));
+        assert!(manager.refresh_liveness(true, true, false, false));
+        for set in [SET_V4, SET_V6, SET_FWD4, SET_FWD6] {
+            let text = nft_output(&["list", "set", "inet", "flowcone", set]).unwrap();
+            assert!(text.contains("elements ="), "{text}");
+        }
+        nft_apply("delete table inet flowcone\n").unwrap();
+    }
 
     #[test]
     fn test_suspend_failure_preserves_pause_state() {
