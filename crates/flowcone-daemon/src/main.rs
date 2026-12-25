@@ -26,7 +26,7 @@ use flowcone_common::{
     ARENA_READ_CAS, ARENA_READ_STANDARD_ACQUIRE, ARENA_READ_X86_TSO, EndpointKey4, EndpointKey6,
     FragArena4, FragArena6, FragKey4, FragKey6, GlobalConfig, PortArena4, PortArena6,
 };
-use session::{LocalUdpScanner, SessionManager, SessionMaps};
+use session::{ApplyStatus, LocalUdpScanner, SessionManager, SessionMaps};
 use std::io::BufRead;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsFd, OwnedFd};
@@ -456,7 +456,6 @@ struct FlushResume {
     wan_eligible: bool,
     is_v6_masq: bool,
     shrink_staged: bool,
-    guards_ready: bool,
 }
 
 impl FlushResume {
@@ -1289,13 +1288,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         let had_v4_flush = flush_v4;
                         let had_v6_flush = flush_v6;
-                        let guards_ready = if resume.is_some_and(|r| r.guards_ready) {
-                            true
-                        } else {
-                            !config.manage_nft
-                                || !(had_v4_flush || had_v6_flush)
-                                || firewall_mgr.suspend_liveness(had_v4_flush, had_v6_flush)
-                        };
+                        // A resume token is created only after the guards succeeded.
+                        let guards_ready = resume.is_some()
+                            || !config.manage_nft
+                            || !(had_v4_flush || had_v6_flush)
+                            || firewall_mgr.suspend_liveness(had_v4_flush, had_v6_flush);
                         if guards_ready
                             && resume.is_none()
                             && ((active_v4 && !applied.v4_enabled)
@@ -1307,38 +1304,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 effective_v6 != 0,
                             );
                         }
-                        let set_ok = guards_ready
-                            && session_mgr.apply_config(
+                        let status = if guards_ready {
+                            session_mgr.apply_config(
                                 g_cfg,
                                 had_v4_flush,
                                 had_v6_flush,
                                 clear_frag4,
                                 clear_frag6,
-                            );
-                        if set_ok {
-                            flush_v4 = false;
-                            flush_v6 = false;
-                            clear_frag4 = false;
-                            clear_frag6 = false;
-                            flush_resume = None;
-                        }
-
-                        if !set_ok {
-                            if guards_ready && session_mgr.flush_yielded {
+                            )
+                        } else {
+                            ApplyStatus::Failed
+                        };
+                        match status {
+                            ApplyStatus::Complete => {
+                                flush_v4 = false;
+                                flush_v6 = false;
+                                clear_frag4 = false;
+                                clear_frag6 = false;
+                                flush_resume = None;
+                            }
+                            ApplyStatus::Yielded => {
                                 flush_resume = Some(FlushResume {
                                     started: resume.map_or_else(Instant::now, |r| r.started),
                                     wan_eligible,
                                     is_v6_masq,
                                     shrink_staged: rules_staged,
-                                    guards_ready,
                                 });
                                 retry_deadline = Some(Instant::now() + Duration::from_millis(5));
-                            } else {
+                            }
+                            ApplyStatus::Failed => {
                                 flush_resume = None;
                                 eprintln!("flowcone: could not publish data-plane config");
                                 retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
                             }
-                        } else if config.manage_nft {
+                        }
+                        if status == ApplyStatus::Complete && config.manage_nft {
                             let sync_ok = rules_staged || firewall_mgr.sync_rules(&fw_cfg);
                             if sync_ok {
                                 firewall_mgr.resume_liveness();
@@ -1346,7 +1346,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 applied.effective_v6 = effective_v6;
                                 applied.v6_masq = is_v6_masq;
                                 applied.liveness =
-                                    firewall_mgr.liveness_supported(active_v4, effective_v6 != 0);
+                                    firewall_mgr.needs_liveness(active_v4, effective_v6 != 0);
                                 if applied.liveness {
                                     if !firewall_mgr.refresh_liveness(
                                         active_v4,
@@ -1384,7 +1384,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
                             }
-                        } else {
+                        } else if status == ApplyStatus::Complete {
                             applied.v4_enabled = active_v4;
                             applied.effective_v6 = effective_v6;
                             applied.v6_masq = is_v6_masq;
@@ -1780,7 +1780,10 @@ mod tests {
             Array::<_, PortArena4>::try_from(aya::maps::Map::Array(MapData::from_fd(fd)?))?;
         let mut manager =
             SessionManager::new(maps, true, true, quiescence::BpfQuiescence::new()?, gc)?;
-        assert!(manager.apply_config(cfg, true, false, false, false));
+        assert_eq!(
+            manager.apply_config(cfg, true, false, false, false),
+            ApplyStatus::Complete
+        );
         for index in 100..174 {
             let slot = verify.get(&index, 0)?;
             assert_eq!(
