@@ -762,7 +762,7 @@ fn tail_call_egress_alloc(ctx: &TcContext, ip_rel: usize, udp_rel: usize, target
 fn prepare_scratch_alloc(
     ctx: &TcContext,
     min_ip_hdr: usize,
-) -> Option<(&'static GlobalConfig, usize, usize, usize, usize, usize)> {
+) -> Option<(&'static GlobalConfig, usize, usize, usize, usize, u64)> {
     // Keep the dispatch configuration across tail calls; ACTIVE_CONFIG may change.
     let selected = (*EGRESS_L2_SCRATCH.get(0)? >> 16) & 1;
     let cfg = CONFIG.get(selected)?;
@@ -772,7 +772,6 @@ fn prepare_scratch_alloc(
     }
     let ip_rel = core::hint::black_box((packed & 0xffff) as usize) & 0x7fff;
     let udp_rel = core::hint::black_box(((packed >> 16) & 0xffff) as usize) & 0x7fff;
-    let frag_rel = core::hint::black_box(((packed >> 32) & 0xffff) as usize) & 0x7fff;
     if udp_rel < ip_rel + min_ip_hdr {
         return None;
     }
@@ -781,16 +780,9 @@ fn prepare_scratch_alloc(
     if !ensure_linear(ctx, &mut data, &mut data_end, udp_rel + 8) {
         return None;
     }
-    Some((cfg, data, data_end, ip_rel, udp_rel, frag_rel))
-}
-
-#[inline(always)]
-fn prepare_egress_alloc(
-    ctx: &TcContext,
-    min_ip_hdr: usize,
-) -> Option<(&'static GlobalConfig, usize, usize, usize, usize)> {
-    let (cfg, data, data_end, ip_rel, udp_rel, _) = prepare_scratch_alloc(ctx, min_ip_hdr)?;
-    Some((cfg, data, data_end, ip_rel, udp_rel))
+    // Defer fragment-offset decoding until after pull_data. Keeping it live here
+    // spills another stack slot across the helper in the IPv6 allocator.
+    Some((cfg, data, data_end, ip_rel, udp_rel, packed))
 }
 
 #[inline(always)]
@@ -1017,7 +1009,7 @@ pub fn flowcone_egress_v6(ctx: TcContext) -> i32 {
 
 #[classifier]
 pub fn flowcone_egress_alloc_v4(ctx: TcContext) -> i32 {
-    let Some((cfg, data, data_end, ip_rel, udp_rel)) = prepare_egress_alloc(&ctx, 20) else {
+    let Some((cfg, data, data_end, ip_rel, udp_rel, _)) = prepare_scratch_alloc(&ctx, 20) else {
         return TC_ACT_SHOT;
     };
     if cfg.enabled_v4 == 0 {
@@ -1046,7 +1038,8 @@ pub fn flowcone_egress_alloc_v4(ctx: TcContext) -> i32 {
 
 #[classifier]
 pub fn flowcone_egress_alloc_v6(ctx: TcContext) -> i32 {
-    let Some((cfg, data, data_end, ip_rel, udp_rel)) = prepare_egress_alloc(&ctx, 40) else {
+    let Some((cfg, data, data_end, ip_rel, udp_rel, offsets)) = prepare_scratch_alloc(&ctx, 40)
+    else {
         return TC_ACT_SHOT;
     };
     if cfg.enabled_v6 == 0 {
@@ -1071,12 +1064,7 @@ pub fn flowcone_egress_alloc_v6(ctx: TcContext) -> i32 {
         // Allocation failure must not bypass NAT for private sources.
         return TC_ACT_SHOT;
     }
-    rewrite_egress_v6_alloc(
-        &ctx,
-        cfg,
-        pack_scratch_offsets(ip_rel, udp_rel, 0),
-        mapped_port,
-    )
+    rewrite_egress_v6_alloc(&ctx, cfg, offsets, mapped_port)
 }
 
 #[classifier]
@@ -1445,10 +1433,11 @@ fn frag_v6_egress_first(
 
 #[classifier]
 pub fn flowcone_frag_v6_egress_alloc(ctx: TcContext) -> i32 {
-    let Some((cfg, data, data_end, ip_rel, udp_rel, frag_rel)) = prepare_scratch_alloc(&ctx, 40)
+    let Some((cfg, data, data_end, ip_rel, udp_rel, offsets)) = prepare_scratch_alloc(&ctx, 40)
     else {
         return TC_ACT_SHOT;
     };
+    let frag_rel = core::hint::black_box(((offsets >> 32) & 0xffff) as usize) & 0x7fff;
     if cfg.enabled_v6 == 0 || frag_rel < ip_rel + 40 || udp_rel < frag_rel + 8 {
         return TC_ACT_SHOT;
     }
@@ -1458,8 +1447,6 @@ pub fn flowcone_frag_v6_egress_alloc(ctx: TcContext) -> i32 {
     let Some(udph) = (unsafe { parse_header_ref_mut::<UdpHdr>(data + udp_rel, data_end) }) else {
         return TC_ACT_SHOT;
     };
-    // Pack offsets to limit the stack held across allocation callbacks.
-    let offsets = core::hint::black_box(pack_scratch_offsets(ip_rel, udp_rel, frag_rel));
     let now = now_sec();
     let mapped = get_or_create_mapping_v6(
         &ctx,
@@ -1773,7 +1760,8 @@ fn rewrite_frag_v4_egress_first(
 
 #[classifier]
 pub fn flowcone_frag_v4_egress_alloc(ctx: TcContext) -> i32 {
-    let Some((cfg, data, data_end, ip_rel, udp_rel)) = prepare_egress_alloc(&ctx, 20) else {
+    let Some((cfg, data, data_end, ip_rel, udp_rel, offsets)) = prepare_scratch_alloc(&ctx, 20)
+    else {
         return TC_ACT_SHOT;
     };
     if cfg.enabled_v4 == 0 {
@@ -1796,7 +1784,7 @@ pub fn flowcone_frag_v4_egress_alloc(ctx: TcContext) -> i32 {
     if mapped == 0 {
         return TC_ACT_SHOT;
     }
-    rewrite_frag_v4_egress_first(&ctx, cfg, pack_scratch_offsets(ip_rel, udp_rel, 0), mapped)
+    rewrite_frag_v4_egress_first(&ctx, cfg, offsets, mapped)
 }
 
 #[classifier]

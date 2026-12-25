@@ -1191,6 +1191,36 @@ fn allocation_backoff_preserves_hits(test: &mut GameGc) {
     );
 }
 
+#[test]
+#[ignore = "requires BPF_PROG_TEST_RUN in a disposable network namespace"]
+fn first_fragment_allocates_mapping() {
+    for family in [Family::V4, Family::V6] {
+        let test = GameGc::new(family);
+        assert!(test.token(INTERNAL_PORT).is_none());
+        let input = test.packet_input(false, GAME_PORT);
+        // Compute the checksum over the complete translated datagram before
+        // splitting it. Only the generated WAN identification is variable.
+        let expected = udp_packet(
+            family,
+            family.public_ip(),
+            family.remote_ip(),
+            PUBLIC_PORT,
+            GAME_PORT,
+        );
+        let (action, first) = test.run_input(false, &udp_fragment(family, &input, 0x1234, false));
+        assert_eq!(action, -1, "{family:?} first fragment");
+        let id = fragment_id(family, &first);
+        assert_eq!(first, udp_fragment(family, &expected, id, false));
+        let token = test.token(INTERNAL_PORT).expect("mapping published");
+        assert_eq!(arena_token_index(token), PUBLIC_PORT);
+        let (action, tail) = test.run_input(false, &udp_fragment(family, &input, 0x1234, true));
+        assert_eq!(action, -1, "{family:?} continuation");
+        assert_eq!(tail, udp_fragment(family, &expected, id, true));
+        test.packet(true, GAME_PORT + 1);
+        assert_eq!(test.token(INTERNAL_PORT), Some(token));
+    }
+}
+
 fn fragment_cache_publication_and_pressure(test: &mut GameGc) {
     const ID: u32 = 0x1234;
     const { assert!(ID > FRAG_MAP_ENTRIES) };
