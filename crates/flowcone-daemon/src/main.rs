@@ -1346,7 +1346,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 applied.effective_v6 = effective_v6;
                                 applied.v6_masq = is_v6_masq;
                                 applied.liveness =
-                                    firewall_mgr.liveness_supported(active_v4, effective_v6 != 0);
+                                    firewall_mgr.needs_liveness(active_v4, effective_v6 != 0);
                                 if applied.liveness {
                                     if !firewall_mgr.refresh_liveness(
                                         active_v4,

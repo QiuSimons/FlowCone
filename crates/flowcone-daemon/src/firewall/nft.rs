@@ -458,10 +458,6 @@ pub(crate) fn generate_standalone_script(cfg: &FirewallConfig<'_>) -> String {
     s
 }
 
-pub(crate) fn generic_liveness_supported(tables: &[GenericTable]) -> bool {
-    !tables.is_empty()
-}
-
 /// Shared liveness refresher using in-process Netlink batching with `nft` CLI
 /// fallback.
 #[allow(clippy::too_many_arguments)]
