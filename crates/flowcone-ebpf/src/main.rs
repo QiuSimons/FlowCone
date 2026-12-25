@@ -106,6 +106,10 @@ fn prepare_packet(
 #[unsafe(no_mangle)]
 pub static ARENA_READ_MODE: u32 = flowcone_common::ARENA_READ_CAS;
 
+/// Default to the runtime-compatible path for unprobed loaders.
+#[unsafe(no_mangle)]
+pub static LEGACY_IPV6_CSUM: u32 = 0;
+
 /// Double-buffered config: ACTIVE_CONFIG selects one of two immutable slots.
 #[map]
 pub static CONFIG: Array<GlobalConfig> = Array::with_max_entries(2, 0);
@@ -617,20 +621,12 @@ fn ingress_v6(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
             return TC_ACT_UNSPEC;
         }
 
-        let mut old_dst_ip = [0u8; 16];
-        copy_ipv6(&mut old_dst_ip, &iph.dst_addr);
+        let diff = unsafe { (*target).inbound_csum_diff };
         let old_dst_port = udph.dst_port;
         copy_ipv6(&mut iph.dst_addr, &new_dst_ip);
         udph.dst_port = new_dst_port;
 
-        if !fixup_csum_v6(
-            ctx,
-            udp_rel,
-            &old_dst_ip,
-            &new_dst_ip,
-            old_dst_port,
-            new_dst_port,
-        ) {
+        if !engine::apply_udp6_diff(ctx, udp_rel, diff, old_dst_port, new_dst_port) {
             return TC_ACT_SHOT;
         }
 
@@ -837,25 +833,29 @@ fn rewrite_egress_v4(
 fn rewrite_egress_v6(
     ctx: &TcContext,
     cfg: &GlobalConfig,
-    data: usize,
-    data_end: usize,
     ip_rel: usize,
     udp_rel: usize,
     mapped_port: u16,
+    cached_diff: Option<u32>,
 ) -> i32 {
+    let data = ctx.data();
+    let data_end = ctx.data_end();
     let Some(iph) = (unsafe { parse_header_ref_mut::<Ipv6Hdr>(data + ip_rel, data_end) }) else {
         return TC_ACT_SHOT;
     };
     let Some(udph) = (unsafe { parse_header_ref_mut::<UdpHdr>(data + udp_rel, data_end) }) else {
         return TC_ACT_SHOT;
     };
-    let mut src_addr = [0u8; 16];
-    copy_ipv6(&mut src_addr, &iph.src_addr);
+    let diff = cached_diff.unwrap_or_else(|| {
+        let mut src_addr = [0u8; 16];
+        copy_ipv6(&mut src_addr, &iph.src_addr);
+        flowcone_common::ipv6_checksum_diff(&src_addr, &cfg.wan_ip6)
+    });
     let src_port = udph.src_port;
     copy_ipv6(&mut iph.src_addr, &cfg.wan_ip6);
     udph.src_port = mapped_port;
 
-    if !fixup_csum_v6(ctx, udp_rel, &src_addr, &cfg.wan_ip6, src_port, mapped_port) {
+    if !engine::apply_udp6_diff(ctx, udp_rel, diff, src_port, mapped_port) {
         return TC_ACT_SHOT;
     }
     TC_ACT_UNSPEC
@@ -909,7 +909,8 @@ fn egress_v4(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
     }
 
     let short_lived = is_short_lived_port(u16::from_be(udph.dst_port));
-    if let Some(mapped_port) = lookup_outbound_v4(cfg, src_ip, src_port, now_sec, short_lived) {
+    if let Some((mapped_port, _)) = lookup_outbound_v4(cfg, src_ip, src_port, now_sec, short_lived)
+    {
         return rewrite_egress_v4(ctx, cfg, data, data_end, ip_rel, udp_rel, mapped_port);
     }
     tail_call_egress_alloc(ctx, ip_rel, udp_rel, TARGET_ALLOC_V4)
@@ -972,8 +973,11 @@ fn egress_v6(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
     }
 
     let short_lived = is_short_lived_port(u16::from_be(udph.dst_port));
-    if let Some(mapped_port) = lookup_outbound_v6(cfg, src_addr, src_port, now_sec, short_lived) {
-        return rewrite_egress_v6(ctx, cfg, data, data_end, ip_rel, udp_rel, mapped_port);
+    if let Some((mapped_port, slot)) =
+        lookup_outbound_v6(cfg, src_addr, src_port, now_sec, short_lived)
+    {
+        let diff = unsafe { (*slot).outbound_csum_diff };
+        return rewrite_egress_v6(ctx, cfg, ip_rel, udp_rel, mapped_port, Some(diff));
     }
     tail_call_egress_alloc(ctx, ip_rel, udp_rel, TARGET_ALLOC_V6)
 }
@@ -998,7 +1002,7 @@ fn rewrite_egress_v6_alloc(
     if !ensure_linear(ctx, &mut data, &mut data_end, udp_rel + 8) {
         return TC_ACT_SHOT;
     }
-    rewrite_egress_v6(ctx, cfg, data, data_end, ip_rel, udp_rel, mapped_port)
+    rewrite_egress_v6(ctx, cfg, ip_rel, udp_rel, mapped_port, None)
 }
 
 #[classifier]
@@ -1433,7 +1437,7 @@ fn frag_v6_egress_first(
         return FRAG_FIRST_UNSPEC;
     }
     let short_lived = is_short_lived_port(u16::from_be(udph.dst_port));
-    if let Some(mapped) = lookup_outbound_v6(cfg, src_ip, src_port, || now, short_lived) {
+    if let Some((mapped, _)) = lookup_outbound_v6(cfg, src_ip, src_port, || now, short_lived) {
         return ((udp_rel as u64) << 32) | ((mapped as u64) << 16) | FRAG_FIRST_HIT;
     }
     ((udp_rel as u64) << 32) | FRAG_FIRST_ALLOC
@@ -1880,7 +1884,7 @@ pub fn flowcone_frag_v4_egress(ctx: TcContext) -> i32 {
         };
     }
     let short_lived = is_short_lived_port(u16::from_be(udph.dst_port));
-    if let Some(mapped) = lookup_outbound_v4(cfg, src_ip, src_port, || now, short_lived) {
+    if let Some((mapped, _)) = lookup_outbound_v4(cfg, src_ip, src_port, || now, short_lived) {
         return rewrite_frag_v4_egress_first(
             &ctx,
             cfg,
@@ -1982,7 +1986,7 @@ unsafe extern "C" fn quoted_udp_step(_: u32, raw: *mut core::ffi::c_void) -> i64
 #[inline(never)]
 fn lookup_icmp6_outbound(cfg: &GlobalConfig, key: &EndpointKey6, now: u32) -> Option<u16> {
     // ICMP feedback preserves the existing timeout class.
-    lookup_outbound_v6(cfg, key.ip, key.port, || now, true)
+    lookup_outbound_v6(cfg, key.ip, key.port, || now, true).map(|(port, _)| port)
 }
 
 #[inline(always)]
@@ -2282,7 +2286,8 @@ pub fn flowcone_icmp_egress_target(ctx: TcContext) -> i32 {
         port: old_emb_dport,
         _pad: 0,
     };
-    let Some(mapped_port) = lookup_outbound_v4(cfg, ep_key.ip, ep_key.port, now_sec, true) else {
+    let Some((mapped_port, _)) = lookup_outbound_v4(cfg, ep_key.ip, ep_key.port, now_sec, true)
+    else {
         return TC_ACT_UNSPEC;
     };
 

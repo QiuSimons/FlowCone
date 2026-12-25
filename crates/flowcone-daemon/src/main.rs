@@ -10,6 +10,7 @@ mod config;
 mod data_plane;
 mod firewall;
 mod gc;
+mod kernel_probe;
 mod netlink;
 #[cfg(test)]
 mod polling_fallback_tests;
@@ -152,91 +153,7 @@ fn shrink_disabled_family_maps<'a>(loader: &mut EbpfLoader<'a>, enable_v4: bool,
 
 fn kernel_supports_standard_acquire() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| probe_standard_acquire().is_some())
-}
-
-fn probe_standard_acquire() -> Option<()> {
-    use aya_obj::generated::{
-        BPF_ADD, BPF_ALU64, BPF_ATOMIC, BPF_CALL, BPF_DW, BPF_EXIT, BPF_IMM, BPF_JEQ, BPF_JMP,
-        BPF_K, BPF_LD, BPF_LOAD_ACQ, BPF_MEM, BPF_MOV, BPF_PSEUDO_MAP_FD, BPF_ST, BPF_STX, BPF_W,
-        BPF_X, bpf_attr, bpf_cmd, bpf_func_id, bpf_insn, bpf_map_type, bpf_prog_info,
-        bpf_prog_type,
-    };
-    use std::mem;
-    use std::os::fd::{AsRawFd, FromRawFd};
-
-    fn instruction(code: u32, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
-        bpf_insn {
-            code: code as u8,
-            _bitfield_1: bpf_insn::new_bitfield_1(dst, src),
-            off,
-            imm,
-        }
-    }
-
-    let definition =
-        aya_obj::Map::new_from_params(bpf_map_type::BPF_MAP_TYPE_ARRAY as u32, 4, 8, 1, 0);
-    let map = MapData::create(definition, "acquire_probe", None).ok()?;
-    let instructions = [
-        instruction(
-            BPF_LD | BPF_DW | BPF_IMM,
-            1,
-            BPF_PSEUDO_MAP_FD as u8,
-            0,
-            map.fd().as_fd().as_raw_fd(),
-        ),
-        instruction(0, 0, 0, 0, 0),
-        instruction(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
-        instruction(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
-        instruction(BPF_ST | BPF_W | BPF_MEM, 10, 0, -4, 0),
-        instruction(
-            BPF_JMP | BPF_CALL,
-            0,
-            0,
-            0,
-            bpf_func_id::BPF_FUNC_map_lookup_elem as i32,
-        ),
-        instruction(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0),
-        instruction(BPF_STX | BPF_DW | BPF_ATOMIC, 0, 0, 0, BPF_LOAD_ACQ as i32),
-        instruction(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-    ];
-    // SAFETY: bpf_attr accepts zeroed fields and padding.
-    let mut attr: bpf_attr = unsafe { mem::zeroed() };
-    // SAFETY: select the BPF_PROG_LOAD member; instruction and license storage stays live.
-    let load = unsafe { &mut attr.__bindgen_anon_3 };
-    load.prog_type = bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS as u32;
-    load.insn_cnt = instructions.len() as u32;
-    load.insns = instructions.as_ptr() as u64;
-    load.license = c"GPL".as_ptr() as u64;
-    // SAFETY: attr and all referenced storage remain valid for the synchronous syscall.
-    let fd = unsafe {
-        syscalls::syscall3(
-            syscalls::Sysno::bpf,
-            bpf_cmd::BPF_PROG_LOAD as usize,
-            &attr as *const bpf_attr as usize,
-            mem::size_of::<bpf_attr>(),
-        )
-    }
-    .ok()?;
-    // SAFETY: BPF_PROG_LOAD returned a new descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    // SAFETY: both UAPI structures accept all-zero initialization.
-    let mut info: bpf_prog_info = unsafe { mem::zeroed() };
-    let mut attr: bpf_attr = unsafe { mem::zeroed() };
-    attr.info.bpf_fd = fd.as_raw_fd() as u32;
-    attr.info.info = &mut info as *mut bpf_prog_info as u64;
-    attr.info.info_len = mem::size_of::<bpf_prog_info>() as u32;
-    // SAFETY: the descriptor and writable info buffer remain valid for this syscall.
-    unsafe {
-        syscalls::syscall3(
-            syscalls::Sysno::bpf,
-            bpf_cmd::BPF_OBJ_GET_INFO_BY_FD as usize,
-            &attr as *const bpf_attr as usize,
-            mem::size_of::<bpf_attr>(),
-        )
-    }
-    .ok()?;
-    (info.jited_prog_len > 0).then_some(())
+    *SUPPORTED.get_or_init(|| kernel_probe::probe_standard_acquire().is_some())
 }
 
 // Userspace architecture and uname can describe an emulator rather than the kernel.
@@ -479,8 +396,10 @@ fn load_ebpf_object_with_read_mode(
         ARENA_READ_X86_TSO | ARENA_READ_STANDARD_ACQUIRE => mode,
         _ => ARENA_READ_CAS,
     };
+    let legacy_csum = u32::from(enable_v6 && kernel_probe::legacy_ipv6_csum());
     let mut loader = EbpfLoader::new();
     loader.override_global("ARENA_READ_MODE", &mode, true);
+    loader.override_global("LEGACY_IPV6_CSUM", &legacy_csum, false);
     for (enabled, arena) in [(enable_v4, "PORT_ARENA_V4"), (enable_v6, "PORT_ARENA_V6")] {
         if enabled {
             loader.map_max_entries(arena, u32::from(max_port) + 1);
