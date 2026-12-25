@@ -748,24 +748,32 @@ pub(crate) fn nft_apply(script: &str) -> Result<(), String> {
     if script.trim().is_empty() {
         return Ok(());
     }
+    run_nft_batch(Command::new("nft").args(["-f", "-"]), script)
+}
 
-    let mut child = Command::new("nft")
-        .args(["-f", "-"])
+fn run_nft_batch(command: &mut Command, script: &str) -> Result<(), String> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to spawn nft: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(script.as_bytes());
+    // Close stdin before waiting. Even on a broken pipe, reap nft and prefer
+    // its diagnostic if it rejected the transaction.
+    let written = child
+        .stdin
+        .take()
+        .expect("piped nft stdin")
+        .write_all(script.as_bytes());
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed to wait for nft: {e}"))?;
+    if !out.status.success() {
+        let diagnostic = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("nft ({}): {}", out.status, diagnostic.trim()));
     }
-
-    match child.wait_with_output() {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        Err(e) => Err(format!("failed to wait for nft: {e}")),
-    }
+    written.map_err(|e| format!("failed to write nft transaction: {e}"))
 }
 
 pub(crate) fn nft_output(args: &[&str]) -> Option<String> {
@@ -863,6 +871,19 @@ pub(crate) fn delete_all_injected_rules(verbose: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incomplete_batch_is_not_success() {
+        // Force a broken pipe even if the writer runs before the reader exits.
+        let script = "# comment\n".repeat(200_000);
+        let error = run_nft_batch(&mut Command::new("true"), &script).unwrap_err();
+        assert!(error.contains("write"), "{error}");
+
+        let reject = &mut Command::new("sh");
+        reject.args(["-c", "echo rejected >&2; exit 1"]);
+        let error = run_nft_batch(reject, &script).unwrap_err();
+        assert!(error.contains("rejected"), "{error}");
+    }
+
     #[test]
     fn test_retry_query_failure_never_appends_over_live_rules() {
         use std::cell::Cell;
