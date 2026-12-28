@@ -404,10 +404,13 @@ fn send_liveness_batch(
                 u16::from_ne_bytes(reply_buf[offset + 4..offset + 6].try_into().unwrap());
             let nlmsg_seq =
                 u32::from_ne_bytes(reply_buf[offset + 8..offset + 12].try_into().unwrap());
-            if nlmsg_len < 16 || offset + nlmsg_len > n {
+            if nlmsg_len < 16 || nlmsg_len > n - offset {
                 return Err("netlink malformed reply");
             }
-            if nlmsg_type == NLMSG_ERROR && offset + 20 <= n {
+            if nlmsg_type == NLMSG_ERROR {
+                if nlmsg_len < 20 {
+                    return Err("netlink reply too short");
+                }
                 let errno =
                     i32::from_ne_bytes(reply_buf[offset + 16..offset + 20].try_into().unwrap());
                 if errno != 0 {
@@ -417,11 +420,7 @@ fn send_liveness_batch(
                     return Ok(());
                 }
             }
-            let aligned = (nlmsg_len + 3) & !3;
-            if aligned == 0 {
-                return Err("netlink malformed header");
-            }
-            offset += aligned;
+            offset += (nlmsg_len + 3) & !3;
         }
     }
 }
@@ -429,6 +428,15 @@ fn send_liveness_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_ack_cannot_borrow_trailing_zeroes_as_status() {
+        use crate::netlink::dump_tests::{frame, injected_pair};
+        let mut reply = frame(NLMSG_ERROR, 0, 7, &[]);
+        reply.extend([0; 4]);
+        let (sock, _peer) = injected_pair(&[reply]);
+        assert!(send_liveness_batch(&sock.into(), &[1], 7, &mut [0; 2048]).is_err());
+    }
 
     #[test]
     fn test_parse_v4_cidr() {

@@ -536,7 +536,7 @@ pub struct NftBaseChain {
     pub prio: String,
 }
 
-/// Parse base chains, hooks and types from `nft list chains`.
+/// Parse base chains, hooks and types from the nft ruleset.
 pub(crate) fn parse_nft_base_chains(output: &str) -> Vec<NftBaseChain> {
     let mut chains = Vec::new();
     let mut current_family = String::new();

@@ -1540,7 +1540,7 @@ mod tests {
             }
             samples.remove(0);
             let (median, p90) = crate::bench_stats::median_p90(&mut samples);
-            eprintln!("PORT_RECONCILE occupied_step={step} median_ns={median} p90_ns={p90}",);
+            eprintln!("PORT_RECONCILE occupied_step={step} median_ns={median} p90_ns={p90}");
         }
         Ok(())
     }
