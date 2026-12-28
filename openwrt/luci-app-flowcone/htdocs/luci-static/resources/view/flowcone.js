@@ -97,18 +97,17 @@ return view.extend({
 					var btn = ev.target;
 					btn.disabled = true;
 					btn.innerText = _('Reloading...');
-					callFlowconeAction('reload').then(function (resp) {
-						btn.disabled = false;
-						btn.innerText = _('Reload Service');
-						if (resp && resp.success === false) {
-							ui.addNotification(null, E('p', _('Failed to reload FlowCone:') + ' ' + (resp.error || '')), 'error');
-						} else {
-							ui.addNotification(null, E('p', _('FlowCone service reloaded successfully.')), 'info');
-						}
+					return callFlowconeAction('reload').then(function (resp) {
+						if (!resp || resp.success !== true)
+							throw new Error((resp && resp.error) || '');
+
+						ui.addNotification(null, E('p', _('FlowCone service reloaded successfully.')), 'info');
 					}).catch(function (err) {
+						var detail = err instanceof Error ? err.message : String(err || '');
+						ui.addNotification(null, E('p', _('Failed to reload FlowCone:') + ' ' + detail), 'error');
+					}).finally(function () {
 						btn.disabled = false;
 						btn.innerText = _('Reload Service');
-						ui.addNotification(null, E('p', _('Failed to reload FlowCone:') + ' ' + (err.message || err)), 'error');
 					});
 				}
 			}, _('Reload Service'));
