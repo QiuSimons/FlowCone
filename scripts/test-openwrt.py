@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory(prefix="flowcone-openwrt-") as temporary:
         'network_find_wan6() { read -r "$1" <<END',
         '${WAN6-wan6}',
         'END',
+        '[ -n "${WAN6-wan6}" ]',
         '}',
         'network_get_device() { read -r "$1" <<END',
         '${DEVICE-wan-dev}',
@@ -95,6 +96,20 @@ with tempfile.TemporaryDirectory(prefix="flowcone-openwrt-") as temporary:
     run("export CFG_interface=custom; service_triggers", ["iface:wan", "iface:custom"])
     run("export CFG_interface=wan-dev; service_triggers", ["iface:wan"], ["iface:wan-dev"])
     run('start_service; stop_service; test ! -e "$STATE_DEV_FILE"; test ! -e "$STATE_ARGS_FILE"', ["open"])
+    # Exercise actual interface selection, not the stub used for nft transactions.
+    discovery = NL.join([
+        '. "$BASE/nat6.sh"',
+        'uci() { case "$2" in show) echo network.backup.proto=dhcpv6;; get) echo "${GATEWAY-}";; esac; }',
+        'ip() { local IFS=" "; case "$*" in',
+        '    "-6 addr show dev wan-dev scope global") [ "$HAS_ADDR" = 1 ] && echo inet6;;',
+        '    "-6 route show default") echo "default via fe80::99 dev offline";;',
+        '    "-6 route show default dev wan-dev") echo "default via fe80::42 dev wan-dev";;',
+        'esac; }',
+    ])
+    run('HAS_ADDR=0; interface; test -z "$device" && test -z "$gateway"', setup=discovery)
+    run('HAS_ADDR=1; interface; test "$device" = wan-dev; test "$gateway" = fe80::42', setup=discovery)
+    run('HAS_ADDR=1; WAN6=; interface; test "$device" = wan-dev; test "$gateway" = fe80::42', setup=discovery)
+    run('HAS_ADDR=1; WAN6=; GATEWAY=fe80::7; interface; test "$gateway" = fe80::7', setup=discovery)
     nat_setup = NL.join([
         '. "$BASE/nat6.sh"',
         'interface() { device=${TEST_DEVICE-wan-dev}; gateway=; }',

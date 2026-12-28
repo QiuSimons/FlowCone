@@ -6,7 +6,7 @@ START=90
 NAT6_ROUTE_FILE=/var/run/nat6.route
 
 interface() {
-	local old_ifs dhcpv6_interface interface_name alias_interface ipaddr ip6gw wan6_iface
+	local old_ifs dhcpv6_interface interface_name alias_interface ipaddr wan6_iface
 	device=""
 	gateway=""
 
@@ -18,12 +18,7 @@ interface() {
 		command -v network_get_device >/dev/null 2>&1 && network_get_device wan6_dev "$wan6_iface" 2>/dev/null
 		if [ -n "$wan6_dev" ] && ip -6 addr show dev "$wan6_dev" scope global 2>/dev/null | grep -q "inet6"; then
 			device="$wan6_dev"
-			ip6gw=$(uci -q get "network.${wan6_iface}.ip6gw")
-			if [ -n "$ip6gw" ]; then
-				gateway="$ip6gw"
-			else
-				gateway=$(ip -6 route show default dev "$device" 2>/dev/null | awk '/via/{for (i = 1; i <= NF; i++) if ($i == "via") { print $(i + 1); exit }}')
-			fi
+			gateway=$(uci -q get "network.${wan6_iface}.ip6gw" || true)
 		fi
 	fi
 
@@ -52,14 +47,10 @@ interface() {
 					;;
 			esac
 			if [ -n "$device" ] && ip -6 addr show dev "$device" scope global 2>/dev/null | grep -q "inet6"; then
-				ip6gw=$(uci -q get "network.${interface_name}.ip6gw")
-				if [ -n "$ip6gw" ]; then
-					gateway="$ip6gw"
-				else
-					gateway=$(ip -6 route show default 2>/dev/null | awk '/via/{for (i = 1; i <= NF; i++) if ($i == "via") { print $(i + 1); exit }}')
-				fi
+				gateway=$(uci -q get "network.${interface_name}.ip6gw" || true)
 				break
 			fi
+			device=""
 		done
 		IFS="$old_ifs"
 	fi
@@ -68,6 +59,10 @@ interface() {
 	default_dev=$(ip -6 route show default 2>/dev/null | awk '/^default/{for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
 	if [ -n "$default_dev" ] && ip -6 addr show dev "$default_dev" scope global 2>/dev/null | grep -q "inet6"; then
 		device="$default_dev"
+		gateway=""
+	fi
+	# A link-local next hop is only meaningful on the selected device.
+	if [ -n "$device" ] && [ -z "$gateway" ]; then
 		gateway=$(ip -6 route show default dev "$device" 2>/dev/null | awk '/via/{for (i = 1; i <= NF; i++) if ($i == "via") { print $(i + 1); exit }}')
 	fi
 }
