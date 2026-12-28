@@ -481,7 +481,6 @@ struct AppliedState {
     ip6: [u8; 16],
     effective_v6: u32,
     v4_enabled: bool,
-    v6_masq: bool,
     liveness: bool,
     ifindex: u32,
     present: bool,
@@ -730,7 +729,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ip6: [0u8; 16],
         effective_v6: 0,
         v4_enabled: false,
-        v6_masq: false,
         liveness: false,
         ifindex: start_ifindex,
         present: start_ifindex != 0,
@@ -1167,10 +1165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Enable translation only when both dispatchers are attached.
             if config_dirty && applied.attachments.available() {
-                let resume = flush_resume.filter(FlushResume::fresh);
-                if resume.is_none() {
-                    flush_resume = None;
-                }
+                let resume = flush_resume.take().filter(FlushResume::fresh);
                 'apply: {
                     let wan_eligible = if config.manage_nft && applied.l2_known {
                         match resume.map(|r| r.wan_eligible) {
@@ -1241,8 +1236,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let active_v4 = config.enable_v4 && resolved_ip4 != 0 && wan_eligible;
                     let shrinking =
                         (applied.v4_enabled && !active_v4) || (applied.effective_v6 > effective_v6);
-                    let mut stage_ok = true;
-                    let mut rules_staged = false;
                     let fw_cfg = firewall::FirewallConfig {
                         iface: &config.iface,
                         enable_v4: active_v4,
@@ -1254,146 +1247,133 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         verbose: config.verbose,
                     };
 
-                    if config.manage_nft && shrinking {
-                        if resume.is_some_and(|r| r.shrink_staged) {
-                            rules_staged = true;
-                        } else {
-                            stage_ok = firewall_mgr.sync_rules(&fw_cfg);
-                            if !stage_ok {
-                                eprintln!(
-                                    "flowcone: could not stage new firewall rules; keeping old data plane"
-                                );
-                                retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                            } else {
-                                rules_staged = true;
-                            }
+                    let rules_staged = config.manage_nft && shrinking;
+                    if rules_staged
+                        && !resume.is_some_and(|r| r.shrink_staged)
+                        && !firewall_mgr.sync_rules(&fw_cfg)
+                    {
+                        eprintln!(
+                            "flowcone: could not stage new firewall rules; keeping old data plane"
+                        );
+                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                        break 'apply;
+                    }
+
+                    let g_cfg = GlobalConfig {
+                        wan_ip4: resolved_ip4,
+                        bypass_mark_mask: config.bypass_mark_mask,
+                        bypass_mark_val: config.bypass_mark_val,
+                        l2_len: applied.l2_len,
+                        wan_ip6: resolved_ip6,
+                        min_port4: config.min_port,
+                        max_port4: config.max_port,
+                        min_port6: config.min_port,
+                        max_port6: config.max_port,
+                        enabled_v4: if active_v4 { 1 } else { 0 },
+                        enabled_v6: effective_v6,
+                        flowcone_mark: config.flowcone_mark,
+                        frag_epoch4,
+                        frag_epoch6,
+                        timeout_sec: config.timeout_sec as u32,
+                    };
+                    let had_v4_flush = flush_v4;
+                    let had_v6_flush = flush_v6;
+                    // A resume token is created only after the guards succeeded.
+                    let guards_ready = resume.is_some()
+                        || !config.manage_nft
+                        || !(had_v4_flush || had_v6_flush)
+                        || firewall_mgr.suspend_liveness(had_v4_flush, had_v6_flush);
+                    if guards_ready
+                        && resume.is_none()
+                        && ((active_v4 && !applied.v4_enabled)
+                            || (effective_v6 != 0 && applied.effective_v6 == 0))
+                    {
+                        session_mgr.reserve_local_ports(
+                            &mut udp_scanner,
+                            active_v4,
+                            effective_v6 != 0,
+                        );
+                    }
+                    let status = if guards_ready {
+                        session_mgr.apply_config(
+                            g_cfg,
+                            had_v4_flush,
+                            had_v6_flush,
+                            clear_frag4,
+                            clear_frag6,
+                        )
+                    } else {
+                        ApplyStatus::Failed
+                    };
+                    match status {
+                        ApplyStatus::Complete => {
+                            flush_v4 = false;
+                            flush_v6 = false;
+                            clear_frag4 = false;
+                            clear_frag6 = false;
+                        }
+                        ApplyStatus::Yielded => {
+                            flush_resume = Some(FlushResume {
+                                started: resume.map_or_else(Instant::now, |r| r.started),
+                                wan_eligible,
+                                is_v6_masq,
+                                shrink_staged: rules_staged,
+                            });
+                            retry_deadline = Some(Instant::now() + Duration::from_millis(5));
+                            break 'apply;
+                        }
+                        ApplyStatus::Failed => {
+                            eprintln!("flowcone: could not publish data-plane config");
+                            retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                            break 'apply;
                         }
                     }
 
-                    if stage_ok {
-                        let g_cfg = GlobalConfig {
-                            wan_ip4: resolved_ip4,
-                            bypass_mark_mask: config.bypass_mark_mask,
-                            bypass_mark_val: config.bypass_mark_val,
-                            l2_len: applied.l2_len,
-                            wan_ip6: resolved_ip6,
-                            min_port4: config.min_port,
-                            max_port4: config.max_port,
-                            min_port6: config.min_port,
-                            max_port6: config.max_port,
-                            enabled_v4: if active_v4 { 1 } else { 0 },
-                            enabled_v6: effective_v6,
-                            flowcone_mark: config.flowcone_mark,
-                            frag_epoch4,
-                            frag_epoch6,
-                            timeout_sec: config.timeout_sec as u32,
-                        };
-                        let had_v4_flush = flush_v4;
-                        let had_v6_flush = flush_v6;
-                        // A resume token is created only after the guards succeeded.
-                        let guards_ready = resume.is_some()
-                            || !config.manage_nft
-                            || !(had_v4_flush || had_v6_flush)
-                            || firewall_mgr.suspend_liveness(had_v4_flush, had_v6_flush);
-                        if guards_ready
-                            && resume.is_none()
-                            && ((active_v4 && !applied.v4_enabled)
-                                || (effective_v6 != 0 && applied.effective_v6 == 0))
-                        {
-                            session_mgr.reserve_local_ports(
-                                &mut udp_scanner,
-                                active_v4,
-                                effective_v6 != 0,
-                            );
-                        }
-                        let status = if guards_ready {
-                            session_mgr.apply_config(
-                                g_cfg,
-                                had_v4_flush,
-                                had_v6_flush,
-                                clear_frag4,
-                                clear_frag6,
-                            )
+                    let synced =
+                        !config.manage_nft || rules_staged || firewall_mgr.sync_rules(&fw_cfg);
+                    if !synced {
+                        eprintln!(
+                            "flowcone: firewall sync failed; rolling back un-synced families"
+                        );
+                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                        let mut rollback = g_cfg;
+                        rollback.enabled_v4 = u32::from(applied.v4_enabled && !had_v4_flush);
+                        rollback.enabled_v6 = if had_v6_flush {
+                            0
                         } else {
-                            ApplyStatus::Failed
+                            applied.effective_v6
                         };
-                        match status {
-                            ApplyStatus::Complete => {
-                                flush_v4 = false;
-                                flush_v6 = false;
-                                clear_frag4 = false;
-                                clear_frag6 = false;
-                                flush_resume = None;
-                            }
-                            ApplyStatus::Yielded => {
-                                flush_resume = Some(FlushResume {
-                                    started: resume.map_or_else(Instant::now, |r| r.started),
-                                    wan_eligible,
-                                    is_v6_masq,
-                                    shrink_staged: rules_staged,
-                                });
-                                retry_deadline = Some(Instant::now() + Duration::from_millis(5));
-                            }
-                            ApplyStatus::Failed => {
-                                flush_resume = None;
-                                eprintln!("flowcone: could not publish data-plane config");
-                                retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                            }
+                        if session_mgr.set_config(rollback) {
+                            applied.v4_enabled = rollback.enabled_v4 != 0;
+                            applied.effective_v6 = rollback.enabled_v6;
+                            break 'apply;
                         }
-                        if status == ApplyStatus::Complete && config.manage_nft {
-                            let sync_ok = rules_staged || firewall_mgr.sync_rules(&fw_cfg);
-                            if sync_ok {
-                                firewall_mgr.resume_liveness();
-                                applied.v4_enabled = active_v4;
-                                applied.effective_v6 = effective_v6;
-                                applied.v6_masq = is_v6_masq;
-                                applied.liveness =
-                                    firewall_mgr.needs_liveness(active_v4, effective_v6 != 0);
-                                if applied.liveness {
-                                    if !firewall_mgr.refresh_liveness(
-                                        active_v4,
-                                        effective_v6 != 0,
-                                        is_v6_masq,
-                                        config.verbose,
-                                    ) {
-                                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                                    }
-                                    last_liveness_refresh = Instant::now();
-                                }
-                            } else {
-                                eprintln!(
-                                    "flowcone: firewall sync failed; rolling back un-synced families"
-                                );
-                                let keep_v4 = applied.v4_enabled && !had_v4_flush;
-                                let keep_v6 = if !had_v6_flush {
-                                    applied.effective_v6
-                                } else {
-                                    0
-                                };
-                                let mut rollback_cfg = g_cfg;
-                                rollback_cfg.enabled_v4 = if keep_v4 { 1 } else { 0 };
-                                rollback_cfg.enabled_v6 = keep_v6;
-                                if session_mgr.set_config(rollback_cfg) {
-                                    applied.v4_enabled = keep_v4;
-                                    applied.effective_v6 = keep_v6;
-                                } else {
-                                    eprintln!(
-                                        "flowcone: rollback publication failed; retaining the published config and retrying firewall sync"
-                                    );
-                                    applied.v4_enabled = active_v4;
-                                    applied.effective_v6 = effective_v6;
-                                    applied.v6_masq = is_v6_masq;
-                                }
-                                retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                            }
-                        } else if status == ApplyStatus::Complete {
-                            applied.v4_enabled = active_v4;
-                            applied.effective_v6 = effective_v6;
-                            applied.v6_masq = is_v6_masq;
-                            applied.liveness = false;
+                        eprintln!(
+                            "flowcone: rollback publication failed; retaining the published config and retrying firewall sync"
+                        );
+                    }
+
+                    // The published modes remain authoritative even if rollback failed.
+                    applied.v4_enabled = active_v4;
+                    applied.effective_v6 = effective_v6;
+                    if !synced {
+                        break 'apply;
+                    }
+                    applied.liveness = config.manage_nft
+                        && firewall_mgr.needs_liveness(active_v4, effective_v6 != 0);
+                    if config.manage_nft {
+                        firewall_mgr.resume_liveness();
+                    }
+                    if applied.liveness {
+                        if !firewall_mgr.refresh_liveness(
+                            active_v4,
+                            effective_v6 != 0,
+                            is_v6_masq,
+                            config.verbose,
+                        ) {
+                            retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
                         }
-                    } else {
-                        flush_resume = None;
+                        last_liveness_refresh = Instant::now();
                     }
                 }
             }
@@ -1428,7 +1408,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !firewall_mgr.refresh_liveness(
                 applied.v4_enabled,
                 applied.effective_v6 != 0,
-                applied.v6_masq,
+                applied.effective_v6 == 2,
                 config.verbose,
             ) {
                 if config.verbose {

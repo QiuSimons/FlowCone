@@ -10,7 +10,6 @@ fn running(v4_enabled: bool, effective_v6: u32) -> AppliedState {
         ip6: [0x20; 16],
         effective_v6,
         v4_enabled,
-        v6_masq: effective_v6 == 2,
         liveness: true,
         ifindex: 17,
         present: true,
