@@ -246,31 +246,26 @@ jobs:
           path: release-dist
           merge-multiple: true
 
-      # Every run re-publishes the complete set, so drop whatever is there instead of
-      # trying to match names: GitHub rewrites `~` to `.` on upload, which makes any
-      # name comparison miss and the upload fail with "already_exists".
-      - name: Clear existing release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      # Overwrite matching assets individually. Never empty a live release before upload.
+      - name: Check downloaded packages
         shell: bash
+        env:
+          SDKS: ${{ needs.prepare.outputs.sdks }}
         run: |
           set -euo pipefail
-          if assets=$(gh release view "$RELEASE_TAG" --json assets -q '.assets[].name' 2>&1); then
-            while IFS= read -r asset; do
-              [ -n "$asset" ] || continue
-              echo "Deleting $asset"
-              gh release delete-asset "$RELEASE_TAG" "$asset" --yes
-            done <<< "$assets"
-          elif [ "$assets" = "release not found" ]; then
-            # A missing/inaccessible repository can also return 404; do not hide it.
-            gh api "repos/$GH_REPO" --silent
-            echo "Release $RELEASE_TAG does not exist yet; no assets to clear."
-          else
-            printf '::error::Failed to inspect release %s: %s\n' "$RELEASE_TAG" "$assets" >&2
-            exit 1
-          fi
+          cd release-dist
+          shopt -s nullglob
+          versions=$(jq -er '.[]' <<< "$SDKS")
+          for sdk in $versions; do
+            for suffix in x86_64 aarch64_generic; do
+              files=(flowcone-*-"$suffix"-openwrt-"$sdk".apk flowcone_*_"$suffix"-openwrt-"$sdk".ipk)
+              [[ ${#files[@]} == 1 && -s "${files[0]}" ]] || { echo "::error::Expected one daemon for $sdk/$suffix"; exit 1; }
+            done
+            for name in nat6 luci-app-flowcone; do
+              files=("$name"[-_]*-openwrt-"$sdk".apk "$name"[-_]*-openwrt-"$sdk".ipk)
+              [[ ${#files[@]} == 1 && -s "${files[0]}" ]] || { echo "::error::Expected one $name for $sdk"; exit 1; }
+            done
+          done
 
       - name: Create or update GitHub release
         uses: softprops/action-gh-release@v3
@@ -278,6 +273,7 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           name: ${{ needs.prepare.outputs.release_name }}
           files: release-dist/*
+          fail_on_unmatched_files: true
           overwrite_files: true
           generate_release_notes: true
           token: ${{ secrets.GITHUB_TOKEN }}
