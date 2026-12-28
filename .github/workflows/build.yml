@@ -176,6 +176,20 @@ jobs:
           echo "Building flowcone-daemon for target: $RUST_TARGET"
           cargo build --release --locked -p flowcone-daemon --target "$RUST_TARGET"
 
+          python3 - "$RUST_TARGET" <<'PY'
+          import hashlib, pathlib, sys
+          target = sys.argv[1]
+          daemon = pathlib.Path("target", target, "release", "flowcone").read_bytes()
+          bpf = pathlib.Path("crates/flowcone-daemon/ebpf/flowcone-ebpf.bin").read_bytes()
+          machine = {"x86_64": 62, "aarch64": 183, "riscv64gc": 243}[target.split("-")[0]]
+          for label, data, expected in [(target, daemon, machine), ("eBPF", bpf, 247)]:
+              if data[:6] != b"\x7fELF\x02\x01" or int.from_bytes(data[18:20], "little") != expected:
+                  sys.exit(f"Unexpected ELF architecture for {label}")
+              print(f"{label} SHA256: {hashlib.sha256(data).hexdigest()}")
+          if daemon.count(bpf) != 1:
+              sys.exit("Daemon must embed the checked-out eBPF object exactly once")
+          PY
+
           mkdir -p openwrt/flowcone/files
           cp "target/${RUST_TARGET}/release/flowcone" openwrt/flowcone/files/flowcone.bin
           chmod +x openwrt/flowcone/files/flowcone.bin
