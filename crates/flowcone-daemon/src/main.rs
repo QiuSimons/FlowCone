@@ -739,7 +739,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut firewall_mgr = FirewallManager::new();
     let start_ifindex = netlink::get_ifindex(&config.iface).unwrap_or(0);
 
-    let mut applied = AppliedState {
+    let applied = AppliedState {
         l2_len: initial_l2.unwrap_or(0),
         l2_known: initial_l2.is_some(),
         ip4: 0,
@@ -751,181 +751,262 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         present: start_ifindex != 0,
         attachments: AttachmentHealth::Ready,
     };
-    let mut frag_epoch4: u32 = 0;
-    let mut frag_epoch6: u32 = 0;
-    let mut clear_frag4 = false;
-    let mut clear_frag6 = false;
-    let mut flush_v4 = false;
-    let mut flush_v6 = false;
-    let mut flush_resume: Option<FlushResume> = None;
-    let mut offload_warned = false;
-    let mut l2_warned = initial_l2.is_none();
-    let mut last_attach_check = Instant::now();
-    let mut last_reserve_scan = Instant::now();
-    let mut last_liveness_refresh = Instant::now();
-    let mut last_gc_run = Instant::now();
+    let now = Instant::now();
+    let mut net = NetworkControl {
+        applied,
+        frag_epoch4: 0,
+        frag_epoch6: 0,
+        clear_frag4: false,
+        clear_frag6: false,
+        flush_v4: false,
+        flush_v6: false,
+        flush_resume: None,
+        offload_warned: false,
+        l2_warned: initial_l2.is_none(),
+        last_attach_check: now,
+        last_liveness_refresh: now,
+        retry_deadline: None,
+        fallback_probe_timer: monitor
+            .is_none()
+            .then_some(FallbackProbeTimer { last_probe: now }),
+    };
     let gc_base_interval = Duration::from_secs(config.gc_interval_sec.max(1));
-    let mut gc_interval = gc_base_interval;
-    let mut rng_state = get_monotonic_coarse_ns() ^ 0x9e3779b97f4a7c15;
-    let mut has_net_event = true;
-    let mut retry_deadline: Option<Instant> = None;
-    let mut fallback_probe_timer = monitor.is_none().then(|| FallbackProbeTimer {
-        last_probe: Instant::now(),
-    });
-
+    let mut schedule = SessionSchedule {
+        last_gc_run: now,
+        gc_interval: gc_base_interval,
+        gc_base_interval,
+        rng_state: get_monotonic_coarse_ns() ^ 0x9e3779b97f4a7c15,
+        last_reserve_scan: now,
+    };
+    let mut initial = true;
     let report_status = std::env::var_os("FLOWCONE_PROCD_STATUS").is_some();
     let mut last_report = None;
     while RUNNING.load(Ordering::SeqCst) {
-        let now_instant = Instant::now();
-        let time_to_gc = gc_interval.saturating_sub(last_gc_run.elapsed());
-        let liveness_active_cur = config.manage_nft && applied.liveness_active();
-        let active_reserve_interval = if session_mgr.is_idle() && !liveness_active_cur {
+        let delay = schedule.next_wake(&config, &net, session_mgr.is_idle(), initial);
+        let Some(mut events) = wait_events(
+            &config,
+            &session_mgr,
+            &sig_read_end,
+            &wake_read_end,
+            &mut monitor,
+            net.applied.ifindex,
+            delay,
+        ) else {
+            break;
+        };
+        events.probe |= initial;
+        initial = false;
+        let reserve_due = schedule.maintain(
+            &config,
+            &net,
+            &mut session_mgr,
+            &mut udp_scanner,
+            events.sessions,
+        );
+        net.reconcile(
+            &config,
+            &mut data_plane,
+            &mut session_mgr,
+            &mut firewall_mgr,
+            &mut udp_scanner,
+            &events,
+        );
+        net.refresh(&config, &mut firewall_mgr, reserve_due);
+        if report_status {
+            net.report(config.manage_nft, &mut last_report);
+        }
+    }
+    if report_status {
+        let _ = std::fs::remove_file("/var/run/flowcone.status");
+    }
+
+    println!("flowcone: stopping");
+    if config.manage_nft {
+        firewall_mgr.remove_rules(config.verbose);
+    }
+    session_mgr.disable_fail_open();
+    data_plane.detach();
+    if config.verbose {
+        println!("flowcone: detached dispatchers");
+    }
+    println!("flowcone: stopped");
+    Ok(())
+}
+
+struct Events {
+    probe: bool,
+    link: bool,
+    sessions: bool,
+}
+fn wait_events(
+    config: &config::Config,
+    session_mgr: &SessionManager,
+    sig_read_end: &OwnedFd,
+    wake_read_end: &OwnedFd,
+    monitor: &mut Option<netlink::EventMonitor>,
+    ifindex: u32,
+    next_wake: Duration,
+) -> Option<Events> {
+    let ts = Timespec {
+        tv_sec: next_wake.as_secs() as i64,
+        tv_nsec: next_wake.subsec_nanos() as i64,
+    };
+
+    let (sig_ready, wake_ready, ev4_ready, ev6_ready, mon_ready) = {
+        let (ev4_fd, ev6_fd) = session_mgr.event_fds();
+        let mon_borrowed = monitor
+            .as_ref()
+            .map(|m| m.as_fd())
+            .unwrap_or(sig_read_end.as_fd());
+        let mut poll_fds = [
+            PollFd::new(sig_read_end, PollFlags::IN),
+            PollFd::new(wake_read_end, PollFlags::IN),
+            PollFd::new(
+                &ev4_fd,
+                PollFlags::IN, // IPv4 ring also carries shared fragment-pressure notifications.
+            ),
+            PollFd::new(
+                &ev6_fd,
+                if config.enable_v6 {
+                    PollFlags::IN
+                } else {
+                    PollFlags::empty()
+                },
+            ),
+            PollFd::new(
+                &mon_borrowed,
+                if monitor.is_some() {
+                    PollFlags::IN | PollFlags::ERR
+                } else {
+                    PollFlags::empty()
+                },
+            ),
+        ];
+        let poll_slice = if monitor.is_some() {
+            &mut poll_fds[..5]
+        } else {
+            &mut poll_fds[..4]
+        };
+
+        match poll(poll_slice, Some(&ts)) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => {
+                if !RUNNING.load(Ordering::SeqCst) {
+                    return None;
+                }
+            }
+            Err(e) => {
+                eprintln!("flowcone: poll error: {:?}", e);
+                return None;
+            }
+        }
+
+        (
+            poll_fds[0].revents().contains(PollFlags::IN),
+            poll_fds[1].revents().contains(PollFlags::IN),
+            poll_fds[2].revents().contains(PollFlags::IN),
+            poll_fds[3].revents().contains(PollFlags::IN),
+            monitor.is_some()
+                && poll_fds[4]
+                    .revents()
+                    .intersects(PollFlags::IN | PollFlags::ERR),
+        )
+    };
+
+    if sig_ready || !RUNNING.load(Ordering::SeqCst) {
+        return None;
+    }
+
+    if wake_ready {
+        let mut buf = [0u8; 32];
+        while let Ok(n) = rustix::io::read(wake_read_end, &mut buf) {
+            if n == 0 {
+                eprintln!("flowcone: wake pipe closed, exiting reactor");
+                return None;
+            }
+        }
+    }
+    let link_event = mon_ready
+        && monitor
+            .as_mut()
+            .is_some_and(|m| m.drain_relevant(ifindex, &config.iface));
+    Some(Events {
+        probe: wake_ready || link_event,
+        link: link_event,
+        sessions: ev4_ready || ev6_ready,
+    })
+}
+
+struct SessionSchedule {
+    last_gc_run: Instant,
+    gc_interval: Duration,
+    gc_base_interval: Duration,
+    rng_state: u64,
+    last_reserve_scan: Instant,
+}
+impl SessionSchedule {
+    fn reserve_interval(idle: bool, live: bool) -> Duration {
+        if idle && !live {
             IDLE_RESERVE_SCAN_INTERVAL
         } else {
             RESERVE_SCAN_INTERVAL
-        };
-        let reserve_active = applied.v4_enabled || applied.effective_v6 != 0;
-        let time_to_reserve = if reserve_active {
-            active_reserve_interval.saturating_sub(last_reserve_scan.elapsed())
-        } else {
-            Duration::from_secs(3600)
-        };
-        let time_to_attach = if applied.present {
-            REATTACH_INTERVAL.saturating_sub(last_attach_check.elapsed())
-        } else {
-            Duration::from_secs(3600)
-        };
-        let time_to_liveness = if liveness_active_cur {
-            LIVENESS_REFRESH_INTERVAL.saturating_sub(last_liveness_refresh.elapsed())
-        } else {
-            Duration::from_secs(3600)
-        };
-        let time_to_retry = retry_deadline
-            .map(|d| d.saturating_duration_since(now_instant))
-            .unwrap_or(Duration::from_secs(3600));
-        let mut next_wake = time_to_gc
-            .min(time_to_reserve)
-            .min(time_to_attach)
-            .min(time_to_liveness)
-            .min(time_to_retry);
-
-        if let Some(timer) = &fallback_probe_timer {
-            let has_wan_addr = (!config.enable_v4 || applied.ip4 != 0)
-                && (!config.enable_v6 || applied.ip6 != [0u8; 16]);
-            next_wake = next_wake.min(timer.remaining(now_instant, has_wan_addr));
         }
-
-        let immediate_probe = has_net_event
+    }
+    fn next_wake(
+        &self,
+        config: &config::Config,
+        net: &NetworkControl,
+        idle: bool,
+        initial: bool,
+    ) -> Duration {
+        let applied = &net.applied;
+        let now = Instant::now();
+        if initial
             || RESYNC_REQUESTED.load(Ordering::Relaxed)
-            || retry_deadline.is_some_and(|d| now_instant >= d);
-        let next_wake = if immediate_probe {
-            Duration::ZERO
-        } else {
-            next_wake.clamp(Duration::from_millis(1), Duration::from_secs(60))
-        };
-        let ts = Timespec {
-            tv_sec: next_wake.as_secs() as i64,
-            tv_nsec: next_wake.subsec_nanos() as i64,
-        };
-
-        let (sig_ready, wake_ready, ev4_ready, ev6_ready, mon_ready) = {
-            let (ev4_fd, ev6_fd) = session_mgr.event_fds();
-            let mon_borrowed = monitor
-                .as_ref()
-                .map(|m| m.as_fd())
-                .unwrap_or(sig_read_end.as_fd());
-            let mut poll_fds = [
-                PollFd::new(&sig_read_end, PollFlags::IN),
-                PollFd::new(&wake_read_end, PollFlags::IN),
-                PollFd::new(
-                    &ev4_fd,
-                    PollFlags::IN, // IPv4 ring also carries shared fragment-pressure notifications.
-                ),
-                PollFd::new(
-                    &ev6_fd,
-                    if config.enable_v6 {
-                        PollFlags::IN
-                    } else {
-                        PollFlags::empty()
-                    },
-                ),
-                PollFd::new(
-                    &mon_borrowed,
-                    if monitor.is_some() {
-                        PollFlags::IN | PollFlags::ERR
-                    } else {
-                        PollFlags::empty()
-                    },
-                ),
-            ];
-            let poll_slice = if monitor.is_some() {
-                &mut poll_fds[..5]
-            } else {
-                &mut poll_fds[..4]
-            };
-
-            match poll(poll_slice, Some(&ts)) {
-                Ok(_) => {}
-                Err(rustix::io::Errno::INTR) => {
-                    if !RUNNING.load(Ordering::SeqCst) {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    eprintln!("flowcone: poll error: {:?}", e);
-                    break;
-                }
-            }
-
-            (
-                poll_fds[0].revents().contains(PollFlags::IN),
-                poll_fds[1].revents().contains(PollFlags::IN),
-                poll_fds[2].revents().contains(PollFlags::IN),
-                poll_fds[3].revents().contains(PollFlags::IN),
-                monitor.is_some()
-                    && poll_fds[4]
-                        .revents()
-                        .intersects(PollFlags::IN | PollFlags::ERR),
-            )
-        };
-
-        if sig_ready || !RUNNING.load(Ordering::SeqCst) {
-            break;
+            || net.retry_deadline.is_some_and(|d| d <= now)
+        {
+            return Duration::ZERO;
         }
-
-        if wake_ready {
-            let mut buf = [0u8; 32];
-            let mut eof = false;
-            while let Ok(n) = rustix::io::read(&wake_read_end, &mut buf) {
-                if n == 0 {
-                    eof = true;
-                    break;
-                }
-            }
-            if eof {
-                eprintln!("flowcone: wake pipe closed, exiting reactor");
-                break;
-            }
-            has_net_event = true;
+        let live = config.manage_nft && applied.liveness_active();
+        let mut delay = self.gc_interval.saturating_sub(self.last_gc_run.elapsed());
+        if applied.v4_enabled || applied.effective_v6 != 0 {
+            delay = delay.min(
+                Self::reserve_interval(idle, live).saturating_sub(self.last_reserve_scan.elapsed()),
+            );
         }
-
-        let link_event = mon_ready
-            && monitor
-                .as_mut()
-                .is_some_and(|m| m.drain_relevant(applied.ifindex, &config.iface));
-        if link_event {
-            has_net_event = true;
+        if applied.present {
+            delay = delay.min(REATTACH_INTERVAL.saturating_sub(net.last_attach_check.elapsed()));
         }
-
-        if ev4_ready || ev6_ready {
+        if live {
+            delay = delay
+                .min(LIVENESS_REFRESH_INTERVAL.saturating_sub(net.last_liveness_refresh.elapsed()));
+        }
+        if let Some(d) = net.retry_deadline {
+            delay = delay.min(d.saturating_duration_since(now));
+        }
+        if let Some(d) = net.fallback_delay(config, now) {
+            delay = delay.min(d);
+        }
+        delay.clamp(Duration::from_millis(1), Duration::from_secs(60))
+    }
+    fn maintain(
+        &mut self,
+        config: &config::Config,
+        net: &NetworkControl,
+        session_mgr: &mut SessionManager,
+        udp_scanner: &mut LocalUdpScanner,
+        ready: bool,
+    ) -> bool {
+        let applied = &net.applied;
+        if ready {
             let now_sec = get_monotonic_coarse_sec();
             let drained = session_mgr.drain_events(now_sec, config.timeout_sec as u32);
-            if drained > 0 && gc_interval > gc_base_interval {
-                gc_interval = gc_base_interval;
+            if drained > 0 && self.gc_interval > self.gc_base_interval {
+                self.gc_interval = self.gc_base_interval;
             }
         }
 
-        if last_gc_run.elapsed() >= gc_interval {
+        if self.last_gc_run.elapsed() >= self.gc_interval {
             let now_sec = get_monotonic_coarse_sec();
             let (v4_swept, v6_swept, backlog) =
                 session_mgr.gc_tick(now_sec, config.timeout_sec as u32);
@@ -936,71 +1017,128 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             if backlog {
-                gc_interval = Duration::from_millis(5);
+                self.gc_interval = Duration::from_millis(5);
             } else if session_mgr.is_idle() {
-                gc_interval = Duration::from_secs(300);
+                self.gc_interval = Duration::from_secs(300);
             } else {
-                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let jitter_ms = ((rng_state >> 33) % 501) as i64 - 250;
-                let target_ms = (gc_base_interval.as_millis() as i64 + jitter_ms).max(500) as u64;
+                self.rng_state = self
+                    .rng_state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1);
+                let jitter_ms = ((self.rng_state >> 33) % 501) as i64 - 250;
+                let target_ms =
+                    (self.gc_base_interval.as_millis() as i64 + jitter_ms).max(500) as u64;
                 let maintenance = Duration::from_millis(target_ms);
-                gc_interval = session_mgr
+                self.gc_interval = session_mgr
                     .next_expiry_delay(now_sec)
                     .map_or(maintenance, |expiry| expiry.min(maintenance));
             }
-            last_gc_run = Instant::now();
+            self.last_gc_run = Instant::now();
         }
 
         let liveness_active = config.manage_nft && applied.liveness_active();
-        let reserve_interval = if session_mgr.is_idle() && !liveness_active {
-            IDLE_RESERVE_SCAN_INTERVAL
-        } else {
-            RESERVE_SCAN_INTERVAL
-        };
-        let reserve_elapsed = last_reserve_scan.elapsed();
-        let liveness_elapsed = last_liveness_refresh.elapsed();
+        let reserve_interval = Self::reserve_interval(session_mgr.is_idle(), liveness_active);
+        let reserve_active = applied.v4_enabled || applied.effective_v6 != 0;
+        let reserve_elapsed = self.last_reserve_scan.elapsed();
+        let liveness_elapsed = net.last_liveness_refresh.elapsed();
         let reserve_due = reserve_elapsed >= reserve_interval
             || (liveness_active
                 && liveness_elapsed >= LIVENESS_REFRESH_INTERVAL
                 && reserve_elapsed + PERIODIC_COALESCE_SLACK >= reserve_interval);
         if reserve_active && reserve_due {
             session_mgr.reserve_local_ports(
-                &mut udp_scanner,
+                udp_scanner,
                 applied.v4_enabled,
                 applied.effective_v6 != 0,
             );
-            last_reserve_scan = Instant::now();
+            self.last_reserve_scan = Instant::now();
         }
+        reserve_due
+    }
+}
 
+struct NetworkControl {
+    applied: AppliedState,
+    frag_epoch4: u32,
+    frag_epoch6: u32,
+    clear_frag4: bool,
+    clear_frag6: bool,
+    flush_v4: bool,
+    flush_v6: bool,
+    flush_resume: Option<FlushResume>,
+    offload_warned: bool,
+    l2_warned: bool,
+    last_attach_check: Instant,
+    last_liveness_refresh: Instant,
+    retry_deadline: Option<Instant>,
+    fallback_probe_timer: Option<FallbackProbeTimer>,
+}
+
+impl NetworkControl {
+    fn report(&self, manage_nft: bool, last_report: &mut Option<(bool, bool)>) {
+        let applied = &self.applied;
+        let ready = self.retry_deadline.is_none()
+            && applied.attachments.available()
+            && (!manage_nft || applied.liveness);
+        let state = (
+            ready && applied.v4_enabled,
+            ready && applied.effective_v6 != 0,
+        );
+        if *last_report != Some(state)
+            && firewall::write_atomic_if_changed(
+                "/var/run/flowcone.status",
+                &format!(
+                    "{} {} {}\n",
+                    std::process::id(),
+                    u8::from(state.0),
+                    u8::from(state.1)
+                ),
+            )
+        {
+            *last_report = Some(state);
+        }
+    }
+
+    fn fallback_delay(&self, config: &config::Config, now: Instant) -> Option<Duration> {
+        let applied = &self.applied;
+        let timer = self.fallback_probe_timer.as_ref()?;
+        let has_wan_addr = (!config.enable_v4 || applied.ip4 != 0)
+            && (!config.enable_v6 || applied.ip6 != [0u8; 16]);
+        Some(timer.remaining(now, has_wan_addr))
+    }
+    fn reconcile(
+        &mut self,
+        config: &config::Config,
+        data_plane: &mut DataPlane,
+        session_mgr: &mut SessionManager,
+        firewall_mgr: &mut FirewallManager,
+        udp_scanner: &mut LocalUdpScanner,
+        events: &Events,
+    ) {
         let resync = RESYNC_REQUESTED.swap(false, Ordering::Relaxed);
-        let retry_due = retry_deadline.is_some_and(|d| Instant::now() >= d);
+        let retry_due = self.retry_deadline.is_some_and(|d| Instant::now() >= d);
         if retry_due {
-            retry_deadline = None;
+            self.retry_deadline = None;
         }
-        let reattach_due = applied.present && last_attach_check.elapsed() >= REATTACH_INTERVAL;
-        let fallback_probe_due = fallback_probe_timer.as_ref().is_some_and(|timer| {
-            let has_wan_addr = (!config.enable_v4 || applied.ip4 != 0)
-                && (!config.enable_v6 || applied.ip6 != [0u8; 16]);
-            timer.remaining(Instant::now(), has_wan_addr).is_zero()
-        });
-        let needs_probe = has_net_event || resync || retry_due || fallback_probe_due;
-
+        let fallback_probe_due = self
+            .fallback_delay(config, Instant::now())
+            .is_some_and(|d| d.is_zero());
+        let applied = &mut self.applied;
+        let reattach_due = applied.present && self.last_attach_check.elapsed() >= REATTACH_INTERVAL;
+        let link_event = events.link;
+        let needs_probe = events.probe || resync || retry_due || fallback_probe_due;
         let mut periodic_check = reattach_due;
         if needs_probe {
-            has_net_event = false;
-            if let Some(timer) = &mut fallback_probe_timer {
+            if let Some(timer) = &mut self.fallback_probe_timer {
                 timer.record_probe(Instant::now());
             }
             let mut config_dirty = resync || retry_due;
-            let mut resolved_ip4 = applied.ip4;
-            let mut resolved_ip6 = applied.ip6;
-
             match netlink::get_iface_l2_len(&config.iface) {
                 Some(l2) => {
                     if !applied.l2_known || applied.l2_len != l2 {
                         applied.l2_len = l2;
                         applied.l2_known = true;
-                        l2_warned = false;
+                        self.l2_warned = false;
                         config_dirty = true;
                     }
                 }
@@ -1009,13 +1147,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         applied.l2_known = false;
                         config_dirty = true;
                     }
-                    if !l2_warned {
+                    if !self.l2_warned {
                         eprintln!(
                             "flowcone: interface {} ARPHRD type {} is not an Ethernet/PPP/RAWIP device; NAT stays disabled (supported: Ethernet, VLAN, PPPoE, RAWIP, TUN, WireGuard)",
                             config.iface,
                             link_type_text(&config.iface)
                         );
-                        l2_warned = true;
+                        self.l2_warned = true;
                     }
                 }
             }
@@ -1034,103 +1172,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 applied.ifindex = 0;
             }
             if check_now {
-                last_attach_check = Instant::now();
+                self.last_attach_check = Instant::now();
             }
             applied.present = present;
-
-            let cur_v4 = if applied.ip4 != 0 {
-                Some(applied.ip4.to_ne_bytes())
-            } else {
-                None
-            };
-            let cur_v6 = if applied.ip6 != [0u8; 16] {
-                Some(applied.ip6)
-            } else {
-                None
-            };
-            let iface_addrs = netlink::get_iface_addrs(cur_ifindex, cur_v4, cur_v6);
-            if config.enable_v4 {
-                match iface_addrs.as_ref().map(|a| a.v4) {
-                    Ok(Some(ip4_bytes)) => {
-                        let ip4 = u32::from_ne_bytes(ip4_bytes);
-                        if ip4 != applied.ip4 {
-                            println!(
-                                "flowcone: WAN IPv4 updated to {}",
-                                Ipv4Addr::from(ip4_bytes)
-                            );
-                            if applied.ip4 != 0 {
-                                println!("flowcone: flushing stale v4 mappings");
-                            }
-                            flush_v4 = true;
-                            frag_epoch4 = frag_epoch4.wrapping_add(1);
-                            clear_frag4 |= frag_epoch4 == 0;
-                            applied.ip4 = ip4;
-                            resolved_ip4 = ip4;
-                            config_dirty = true;
-                        }
-                    }
-                    Ok(None) => {
-                        if applied.ip4 != 0 {
-                            println!("flowcone: WAN interface lost IPv4");
-                            flush_v4 = true;
-                            frag_epoch4 = frag_epoch4.wrapping_add(1);
-                            clear_frag4 |= frag_epoch4 == 0;
-                            applied.ip4 = 0;
-                            resolved_ip4 = 0;
-                            config_dirty = true;
-                        }
-                    }
-                    Err(e) => {
-                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                        if config.verbose {
-                            eprintln!(
-                                "flowcone: warning: transient netlink address query error: {:?}",
-                                e
-                            );
-                        }
-                    }
-                }
-            }
-
-            if config.enable_v6 {
-                match iface_addrs.as_ref().map(|a| a.v6) {
-                    Ok(Some(ip6)) => {
-                        if ip6 != applied.ip6 {
-                            println!("flowcone: WAN IPv6 updated to {}", Ipv6Addr::from(ip6));
-                            if applied.ip6 != [0u8; 16] {
-                                println!("flowcone: flushing stale v6 mappings");
-                            }
-                            flush_v6 = true;
-                            frag_epoch6 = frag_epoch6.wrapping_add(1);
-                            clear_frag6 |= frag_epoch6 == 0;
-                            applied.ip6 = ip6;
-                            resolved_ip6 = ip6;
-                            config_dirty = true;
-                        }
-                    }
-                    Ok(None) => {
-                        if applied.ip6 != [0u8; 16] {
-                            println!("flowcone: WAN interface lost IPv6");
-                            flush_v6 = true;
-                            frag_epoch6 = frag_epoch6.wrapping_add(1);
-                            clear_frag6 |= frag_epoch6 == 0;
-                            applied.ip6 = [0u8; 16];
-                            resolved_ip6 = [0u8; 16];
-                            config_dirty = true;
-                        }
-                    }
-                    Err(e) => {
-                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                        if config.verbose {
-                            eprintln!(
-                                "flowcone: warning: transient netlink address query error: {:?}",
-                                e
-                            );
-                        }
-                    }
-                }
-            }
-
+            config_dirty |= self.probe_addresses(config, cur_ifindex);
+            let applied = &mut self.applied;
             if check_now || (retry_due && applied.attachments.needs_retry()) {
                 periodic_check = false;
                 let result = if recreated {
@@ -1148,249 +1194,346 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 config_dirty |= applied.finish_attachment(
                     result,
-                    &mut retry_deadline,
-                    &config,
-                    &mut firewall_mgr,
-                    &mut session_mgr,
+                    &mut self.retry_deadline,
+                    config,
+                    firewall_mgr,
+                    session_mgr,
                 );
             }
 
             // Enable translation only when both dispatchers are attached.
             if config_dirty && applied.attachments.available() {
-                let resume = flush_resume.take().filter(FlushResume::fresh);
-                'apply: {
-                    let wan_eligible = if config.manage_nft && applied.l2_known {
-                        match resume.map(|r| r.wan_eligible) {
-                            Some(eligible) => eligible,
-                            None => match firewall::prepare_hardware_offload_wan(&config.iface) {
-                                Ok(Some(false)) => {
-                                    offload_warned = false;
-                                    true
-                                }
-                                Ok(Some(true)) => {
-                                    if !offload_warned {
-                                        eprintln!(
-                                            "flowcone: unsupported hardware offload on {}, suspending UDP translation; adjust hardware offload rules or disable hardware offload",
-                                            config.iface
-                                        );
-                                        offload_warned = true;
-                                    }
-                                    false
-                                }
-                                Ok(None) => {
-                                    eprintln!(
-                                        "flowcone: cannot enumerate nft rules, deferring data-plane update"
-                                    );
-                                    retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                                    break 'apply;
-                                }
-                                Err(e) => {
-                                    if !offload_warned {
-                                        eprintln!(
-                                            "flowcone: could not safely split hardware flowtable on {}; disabling UDP translation and retrying: {e}",
-                                            config.iface
-                                        );
-                                        offload_warned = true;
-                                    }
-                                    retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                                    false
-                                }
-                            },
+                self.publish(config, session_mgr, firewall_mgr, udp_scanner);
+            }
+        }
+        let applied = &mut self.applied;
+        if periodic_check {
+            self.last_attach_check = Instant::now();
+            let result = data_plane.ensure_last(config.verbose);
+            // The publication phase has passed, so wake the next iteration.
+            if applied.finish_attachment(
+                result,
+                &mut self.retry_deadline,
+                config,
+                firewall_mgr,
+                session_mgr,
+            ) {
+                self.retry_deadline = Some(Instant::now());
+            }
+        }
+    }
+    fn probe_addresses(&mut self, config: &config::Config, cur_ifindex: u32) -> bool {
+        let applied = &mut self.applied;
+        let mut config_dirty = false;
+        let cur_v4 = if applied.ip4 != 0 {
+            Some(applied.ip4.to_ne_bytes())
+        } else {
+            None
+        };
+        let cur_v6 = if applied.ip6 != [0u8; 16] {
+            Some(applied.ip6)
+        } else {
+            None
+        };
+        let iface_addrs = netlink::get_iface_addrs(cur_ifindex, cur_v4, cur_v6);
+        if config.enable_v4 {
+            match iface_addrs.as_ref().map(|a| a.v4) {
+                Ok(Some(ip4_bytes)) => {
+                    let ip4 = u32::from_ne_bytes(ip4_bytes);
+                    if ip4 != applied.ip4 {
+                        println!(
+                            "flowcone: WAN IPv4 updated to {}",
+                            Ipv4Addr::from(ip4_bytes)
+                        );
+                        if applied.ip4 != 0 {
+                            println!("flowcone: flushing stale v4 mappings");
                         }
-                    } else {
-                        applied.l2_known
-                    };
-                    let is_v6_masq =
-                        if config.enable_v6 && resolved_ip6 != [0u8; 16] && wan_eligible {
-                            match resume.map(|r| r.is_v6_masq) {
-                                Some(masq) => masq,
-                                None => firewall::is_ipv6_masq_enabled(&config.iface),
-                            }
-                        } else {
-                            false
-                        };
-                    let effective_v6 = if wan_eligible {
-                        resolve_effective_v6(config.enable_v6, resolved_ip6, is_v6_masq)
-                    } else {
-                        0
-                    };
-
-                    if effective_v6 != applied.effective_v6 {
-                        let desc = match effective_v6 {
-                            0 => "disabled (no WAN IPv6 address)",
-                            1 => "auto-adaptive (ULA NAT66 + Native GUA wire-speed routing)",
-                            2 => "full NAT66 (masquerade detected in nftables)",
-                            _ => "custom",
-                        };
-                        println!("flowcone: IPv6 operational mode: {}", desc);
+                        self.flush_v4 = true;
+                        self.frag_epoch4 = self.frag_epoch4.wrapping_add(1);
+                        self.clear_frag4 |= self.frag_epoch4 == 0;
+                        applied.ip4 = ip4;
+                        config_dirty = true;
                     }
-
-                    let active_v4 = config.enable_v4 && resolved_ip4 != 0 && wan_eligible;
-                    let shrinking =
-                        (applied.v4_enabled && !active_v4) || (applied.effective_v6 > effective_v6);
-                    let fw_cfg = firewall::FirewallConfig {
-                        iface: &config.iface,
-                        enable_v4: active_v4,
-                        enable_v6: effective_v6 != 0,
-                        is_v6_masq,
-                        mark: config.flowcone_mark,
-                        bypass_mask: config.bypass_mark_mask,
-                        bypass_val: config.bypass_mark_val,
-                        verbose: config.verbose,
-                    };
-
-                    let rules_staged = config.manage_nft && shrinking;
-                    if rules_staged
-                        && !resume.is_some_and(|r| r.shrink_staged)
-                        && !firewall_mgr.sync_rules(&fw_cfg)
-                    {
+                }
+                Ok(None) => {
+                    if applied.ip4 != 0 {
+                        println!("flowcone: WAN interface lost IPv4");
+                        self.flush_v4 = true;
+                        self.frag_epoch4 = self.frag_epoch4.wrapping_add(1);
+                        self.clear_frag4 |= self.frag_epoch4 == 0;
+                        applied.ip4 = 0;
+                        config_dirty = true;
+                    }
+                }
+                Err(e) => {
+                    self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                    if config.verbose {
                         eprintln!(
-                            "flowcone: could not stage new firewall rules; keeping old data plane"
+                            "flowcone: warning: transient netlink address query error: {:?}",
+                            e
                         );
-                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                        break 'apply;
-                    }
-
-                    let g_cfg = GlobalConfig {
-                        wan_ip4: resolved_ip4,
-                        bypass_mark_mask: config.bypass_mark_mask,
-                        bypass_mark_val: config.bypass_mark_val,
-                        l2_len: applied.l2_len,
-                        wan_ip6: resolved_ip6,
-                        min_port4: config.min_port,
-                        max_port4: config.max_port,
-                        min_port6: config.min_port,
-                        max_port6: config.max_port,
-                        enabled_v4: if active_v4 { 1 } else { 0 },
-                        enabled_v6: effective_v6,
-                        flowcone_mark: config.flowcone_mark,
-                        frag_epoch4,
-                        frag_epoch6,
-                        timeout_sec: config.timeout_sec as u32,
-                    };
-                    let had_v4_flush = flush_v4;
-                    let had_v6_flush = flush_v6;
-                    // A resume token is created only after the guards succeeded.
-                    let guards_ready = resume.is_some()
-                        || !config.manage_nft
-                        || !(had_v4_flush || had_v6_flush)
-                        || firewall_mgr.suspend_liveness(had_v4_flush, had_v6_flush);
-                    if guards_ready
-                        && resume.is_none()
-                        && ((active_v4 && !applied.v4_enabled)
-                            || (effective_v6 != 0 && applied.effective_v6 == 0))
-                    {
-                        session_mgr.reserve_local_ports(
-                            &mut udp_scanner,
-                            active_v4,
-                            effective_v6 != 0,
-                        );
-                    }
-                    let status = if guards_ready {
-                        session_mgr.apply_config(
-                            g_cfg,
-                            had_v4_flush,
-                            had_v6_flush,
-                            clear_frag4,
-                            clear_frag6,
-                        )
-                    } else {
-                        ApplyStatus::Failed
-                    };
-                    match status {
-                        ApplyStatus::Complete => {
-                            flush_v4 = false;
-                            flush_v6 = false;
-                            clear_frag4 = false;
-                            clear_frag6 = false;
-                        }
-                        ApplyStatus::Yielded => {
-                            flush_resume = Some(FlushResume {
-                                started: resume.map_or_else(Instant::now, |r| r.started),
-                                wan_eligible,
-                                is_v6_masq,
-                                shrink_staged: rules_staged,
-                            });
-                            retry_deadline = Some(Instant::now() + Duration::from_millis(5));
-                            break 'apply;
-                        }
-                        ApplyStatus::Failed => {
-                            eprintln!("flowcone: could not publish data-plane config");
-                            retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                            break 'apply;
-                        }
-                    }
-
-                    let synced =
-                        !config.manage_nft || rules_staged || firewall_mgr.sync_rules(&fw_cfg);
-                    if !synced {
-                        eprintln!(
-                            "flowcone: firewall sync failed; rolling back un-synced families"
-                        );
-                        retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                        let mut rollback = g_cfg;
-                        rollback.enabled_v4 = u32::from(applied.v4_enabled && !had_v4_flush);
-                        rollback.enabled_v6 = if had_v6_flush {
-                            0
-                        } else {
-                            applied.effective_v6
-                        };
-                        if session_mgr.set_config(rollback) {
-                            applied.v4_enabled = rollback.enabled_v4 != 0;
-                            applied.effective_v6 = rollback.enabled_v6;
-                            break 'apply;
-                        }
-                        eprintln!(
-                            "flowcone: rollback publication failed; retaining the published config and retrying firewall sync"
-                        );
-                    }
-
-                    // The published modes remain authoritative even if rollback failed.
-                    applied.v4_enabled = active_v4;
-                    applied.effective_v6 = effective_v6;
-                    if !synced {
-                        break 'apply;
-                    }
-                    applied.liveness = config.manage_nft
-                        && firewall_mgr.needs_liveness(active_v4, effective_v6 != 0);
-                    if config.manage_nft {
-                        firewall_mgr.resume_liveness();
-                    }
-                    if applied.liveness {
-                        if !firewall_mgr.refresh_liveness(
-                            active_v4,
-                            effective_v6 != 0,
-                            is_v6_masq,
-                            config.verbose,
-                        ) {
-                            retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
-                        }
-                        last_liveness_refresh = Instant::now();
                     }
                 }
             }
         }
 
-        if periodic_check {
-            last_attach_check = Instant::now();
-            let result = data_plane.ensure_last(config.verbose);
-            // The publication phase has passed, so wake the next iteration.
-            if applied.finish_attachment(
-                result,
-                &mut retry_deadline,
-                &config,
-                &mut firewall_mgr,
-                &mut session_mgr,
-            ) {
-                retry_deadline = Some(Instant::now());
+        if config.enable_v6 {
+            match iface_addrs.as_ref().map(|a| a.v6) {
+                Ok(Some(ip6)) => {
+                    if ip6 != applied.ip6 {
+                        println!("flowcone: WAN IPv6 updated to {}", Ipv6Addr::from(ip6));
+                        if applied.ip6 != [0u8; 16] {
+                            println!("flowcone: flushing stale v6 mappings");
+                        }
+                        self.flush_v6 = true;
+                        self.frag_epoch6 = self.frag_epoch6.wrapping_add(1);
+                        self.clear_frag6 |= self.frag_epoch6 == 0;
+                        applied.ip6 = ip6;
+                        config_dirty = true;
+                    }
+                }
+                Ok(None) => {
+                    if applied.ip6 != [0u8; 16] {
+                        println!("flowcone: WAN interface lost IPv6");
+                        self.flush_v6 = true;
+                        self.frag_epoch6 = self.frag_epoch6.wrapping_add(1);
+                        self.clear_frag6 |= self.frag_epoch6 == 0;
+                        applied.ip6 = [0u8; 16];
+                        config_dirty = true;
+                    }
+                }
+                Err(e) => {
+                    self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                    if config.verbose {
+                        eprintln!(
+                            "flowcone: warning: transient netlink address query error: {:?}",
+                            e
+                        );
+                    }
+                }
+            }
+        }
+        config_dirty
+    }
+    fn publish(
+        &mut self,
+        config: &config::Config,
+        session_mgr: &mut SessionManager,
+        firewall_mgr: &mut FirewallManager,
+        udp_scanner: &mut LocalUdpScanner,
+    ) {
+        let applied = &mut self.applied;
+        let resume = self.flush_resume.take().filter(FlushResume::fresh);
+        let wan_eligible = if config.manage_nft && applied.l2_known {
+            match resume.map(|r| r.wan_eligible) {
+                Some(eligible) => eligible,
+                None => match firewall::prepare_hardware_offload_wan(&config.iface) {
+                    Ok(Some(false)) => {
+                        self.offload_warned = false;
+                        true
+                    }
+                    Ok(Some(true)) => {
+                        if !self.offload_warned {
+                            eprintln!(
+                                "flowcone: unsupported hardware offload on {}, suspending UDP translation; adjust hardware offload rules or disable hardware offload",
+                                config.iface
+                            );
+                            self.offload_warned = true;
+                        }
+                        false
+                    }
+                    Ok(None) => {
+                        eprintln!(
+                            "flowcone: cannot enumerate nft rules, deferring data-plane update"
+                        );
+                        self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                        return;
+                    }
+                    Err(e) => {
+                        if !self.offload_warned {
+                            eprintln!(
+                                "flowcone: could not safely split hardware flowtable on {}; disabling UDP translation and retrying: {e}",
+                                config.iface
+                            );
+                            self.offload_warned = true;
+                        }
+                        self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                        false
+                    }
+                },
+            }
+        } else {
+            applied.l2_known
+        };
+        let is_v6_masq = if config.enable_v6 && applied.ip6 != [0u8; 16] && wan_eligible {
+            match resume.map(|r| r.is_v6_masq) {
+                Some(masq) => masq,
+                None => firewall::is_ipv6_masq_enabled(&config.iface),
+            }
+        } else {
+            false
+        };
+        let effective_v6 = if wan_eligible {
+            resolve_effective_v6(config.enable_v6, applied.ip6, is_v6_masq)
+        } else {
+            0
+        };
+
+        if effective_v6 != applied.effective_v6 {
+            let desc = match effective_v6 {
+                0 => "disabled (no WAN IPv6 address)",
+                1 => "auto-adaptive (ULA NAT66 + Native GUA wire-speed routing)",
+                2 => "full NAT66 (masquerade detected in nftables)",
+                _ => "custom",
+            };
+            println!("flowcone: IPv6 operational mode: {}", desc);
+        }
+
+        let active_v4 = config.enable_v4 && applied.ip4 != 0 && wan_eligible;
+        let shrinking = (applied.v4_enabled && !active_v4) || (applied.effective_v6 > effective_v6);
+        let fw_cfg = firewall::FirewallConfig {
+            iface: &config.iface,
+            enable_v4: active_v4,
+            enable_v6: effective_v6 != 0,
+            is_v6_masq,
+            mark: config.flowcone_mark,
+            bypass_mask: config.bypass_mark_mask,
+            bypass_val: config.bypass_mark_val,
+            verbose: config.verbose,
+        };
+
+        let rules_staged = config.manage_nft && shrinking;
+        if rules_staged
+            && !resume.is_some_and(|r| r.shrink_staged)
+            && !firewall_mgr.sync_rules(&fw_cfg)
+        {
+            eprintln!("flowcone: could not stage new firewall rules; keeping old data plane");
+            self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+            return;
+        }
+
+        let g_cfg = GlobalConfig {
+            wan_ip4: applied.ip4,
+            bypass_mark_mask: config.bypass_mark_mask,
+            bypass_mark_val: config.bypass_mark_val,
+            l2_len: applied.l2_len,
+            wan_ip6: applied.ip6,
+            min_port4: config.min_port,
+            max_port4: config.max_port,
+            min_port6: config.min_port,
+            max_port6: config.max_port,
+            enabled_v4: if active_v4 { 1 } else { 0 },
+            enabled_v6: effective_v6,
+            flowcone_mark: config.flowcone_mark,
+            frag_epoch4: self.frag_epoch4,
+            frag_epoch6: self.frag_epoch6,
+            timeout_sec: config.timeout_sec as u32,
+        };
+        let had_v4_flush = self.flush_v4;
+        let had_v6_flush = self.flush_v6;
+        // A resume token is created only after the guards succeeded.
+        let guards_ready = resume.is_some()
+            || !config.manage_nft
+            || !(had_v4_flush || had_v6_flush)
+            || firewall_mgr.suspend_liveness(had_v4_flush, had_v6_flush);
+        if guards_ready
+            && resume.is_none()
+            && ((active_v4 && !applied.v4_enabled)
+                || (effective_v6 != 0 && applied.effective_v6 == 0))
+        {
+            session_mgr.reserve_local_ports(udp_scanner, active_v4, effective_v6 != 0);
+        }
+        let status = if guards_ready {
+            session_mgr.apply_config(
+                g_cfg,
+                had_v4_flush,
+                had_v6_flush,
+                self.clear_frag4,
+                self.clear_frag6,
+            )
+        } else {
+            ApplyStatus::Failed
+        };
+        match status {
+            ApplyStatus::Complete => {
+                self.flush_v4 = false;
+                self.flush_v6 = false;
+                self.clear_frag4 = false;
+                self.clear_frag6 = false;
+            }
+            ApplyStatus::Yielded => {
+                self.flush_resume = Some(FlushResume {
+                    started: resume.map_or_else(Instant::now, |r| r.started),
+                    wan_eligible,
+                    is_v6_masq,
+                    shrink_staged: rules_staged,
+                });
+                self.retry_deadline = Some(Instant::now() + Duration::from_millis(5));
+                return;
+            }
+            ApplyStatus::Failed => {
+                eprintln!("flowcone: could not publish data-plane config");
+                self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                return;
             }
         }
 
+        let synced = !config.manage_nft || rules_staged || firewall_mgr.sync_rules(&fw_cfg);
+        if !synced {
+            eprintln!("flowcone: firewall sync failed; rolling back un-synced families");
+            self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+            let mut rollback = g_cfg;
+            rollback.enabled_v4 = u32::from(applied.v4_enabled && !had_v4_flush);
+            rollback.enabled_v6 = if had_v6_flush {
+                0
+            } else {
+                applied.effective_v6
+            };
+            if session_mgr.set_config(rollback) {
+                applied.v4_enabled = rollback.enabled_v4 != 0;
+                applied.effective_v6 = rollback.enabled_v6;
+                return;
+            }
+            eprintln!(
+                "flowcone: rollback publication failed; retaining the published config and retrying firewall sync"
+            );
+        }
+
+        // The published modes remain authoritative even if rollback failed.
+        applied.v4_enabled = active_v4;
+        applied.effective_v6 = effective_v6;
+        if !synced {
+            return;
+        }
+        applied.liveness =
+            config.manage_nft && firewall_mgr.needs_liveness(active_v4, effective_v6 != 0);
+        if config.manage_nft {
+            firewall_mgr.resume_liveness();
+        }
+        if applied.liveness {
+            if !firewall_mgr.refresh_liveness(
+                active_v4,
+                effective_v6 != 0,
+                is_v6_masq,
+                config.verbose,
+            ) {
+                self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+            }
+            self.last_liveness_refresh = Instant::now();
+        }
+    }
+    fn refresh(
+        &mut self,
+        config: &config::Config,
+        firewall_mgr: &mut FirewallManager,
+        reserve_due: bool,
+    ) {
+        let applied = &self.applied;
         if config.manage_nft
             && applied.liveness_active()
-            && (last_liveness_refresh.elapsed() >= LIVENESS_REFRESH_INTERVAL
+            && (self.last_liveness_refresh.elapsed() >= LIVENESS_REFRESH_INTERVAL
                 || (reserve_due
-                    && last_liveness_refresh.elapsed() + PERIODIC_COALESCE_SLACK
+                    && self.last_liveness_refresh.elapsed() + PERIODIC_COALESCE_SLACK
                         >= LIVENESS_REFRESH_INTERVAL))
         {
             if !firewall_mgr.refresh_liveness(
@@ -1402,48 +1545,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if config.verbose {
                     eprintln!("flowcone: liveness refresh failed; scheduling resync");
                 }
-                retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
             }
-            last_liveness_refresh = Instant::now();
-        }
-        if report_status {
-            let ready = retry_deadline.is_none()
-                && applied.attachments.available()
-                && (!config.manage_nft || applied.liveness);
-            let state = (
-                ready && applied.v4_enabled,
-                ready && applied.effective_v6 != 0,
-            );
-            if last_report != Some(state)
-                && firewall::write_atomic_if_changed(
-                    "/var/run/flowcone.status",
-                    &format!(
-                        "{} {} {}\n",
-                        std::process::id(),
-                        u8::from(state.0),
-                        u8::from(state.1)
-                    ),
-                )
-            {
-                last_report = Some(state);
-            }
+            self.last_liveness_refresh = Instant::now();
         }
     }
-    if report_status {
-        let _ = std::fs::remove_file("/var/run/flowcone.status");
-    }
-
-    println!("flowcone: stopping");
-    if config.manage_nft {
-        firewall_mgr.remove_rules(config.verbose);
-    }
-    session_mgr.disable_fail_open();
-    data_plane.detach();
-    if config.verbose {
-        println!("flowcone: detached dispatchers");
-    }
-    println!("flowcone: stopped");
-    Ok(())
 }
 
 #[cfg(test)]
