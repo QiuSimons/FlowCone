@@ -536,33 +536,36 @@ pub struct NftBaseChain {
     pub prio: String,
 }
 
+fn chain_lines(output: &str) -> impl Iterator<Item = (&str, &str, &str, &str)> {
+    let mut table = None;
+    let mut chain = None;
+    output.lines().map(str::trim).filter_map(move |line| {
+        if let Some(header) = line.strip_prefix("table ") {
+            chain = None;
+            table = header.split_once('{').and_then(|(names, _)| {
+                let mut fields = names.split_whitespace();
+                Some((fields.next()?, fields.next()?))
+            });
+        } else if let Some(header) = line.strip_prefix("chain ") {
+            chain = header
+                .split_once('{')
+                .map(|(name, _)| name.trim())
+                .filter(|name| !name.is_empty());
+        } else if line == "}" {
+            chain = None;
+        } else {
+            let (family, table) = table?;
+            return Some((family, table, chain?, line));
+        }
+        None
+    })
+}
+
 /// Parse base chains, hooks and types from the nft ruleset.
 pub(crate) fn parse_nft_base_chains(output: &str) -> Vec<NftBaseChain> {
     let mut chains = Vec::new();
-    let mut current_family = String::new();
-    let mut current_table = String::new();
-    let mut current_chain = String::new();
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("table ") {
-            if let Some(brace_idx) = trimmed.find('{') {
-                let table_part = trimmed[6..brace_idx].trim();
-                let parts: Vec<&str> = table_part.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    current_family = parts[0].to_string();
-                    current_table = parts[1].to_string();
-                }
-            }
-        } else if trimmed.starts_with("chain ") {
-            if let Some(brace_idx) = trimmed.find('{') {
-                let chain_part = trimmed[6..brace_idx].trim();
-                current_chain = chain_part.to_string();
-            }
-        } else if trimmed.starts_with("type ")
-            && !current_chain.is_empty()
-            && trimmed.contains("hook ")
-        {
+    for (family, table, name, trimmed) in chain_lines(output) {
+        if trimmed.starts_with("type ") && trimmed.contains("hook ") {
             let mut chain_type = String::new();
             let mut hook = String::new();
             let mut prio = String::new();
@@ -589,21 +592,18 @@ pub(crate) fn parse_nft_base_chains(output: &str) -> Vec<NftBaseChain> {
                 }
             }
 
-            if !current_table.is_empty() && !current_chain.is_empty() && !hook.is_empty() {
+            if !hook.is_empty() {
                 chains.push(NftBaseChain {
-                    family: current_family.clone(),
-                    table: current_table.clone(),
-                    name: current_chain.clone(),
+                    family: family.into(),
+                    table: table.into(),
+                    name: name.into(),
                     hook,
                     chain_type,
                     prio,
                 });
             }
-        } else if trimmed == "}" {
-            current_chain.clear();
         }
     }
-
     chains
 }
 
@@ -617,48 +617,18 @@ pub struct RuleToDelete {
 
 /// Find FlowCone rule handles in `nft -a list ruleset`.
 pub(crate) fn find_all_flowcone_rules(ruleset_output: &str) -> Vec<RuleToDelete> {
-    let mut rules = Vec::new();
-    let mut current_family = String::new();
-    let mut current_table = String::new();
-    let mut current_chain = String::new();
-
-    for line in ruleset_output.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("table ") {
-            if let Some(brace_idx) = trimmed.find('{') {
-                let table_part = trimmed[6..brace_idx].trim();
-                let parts: Vec<&str> = table_part.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    current_family = parts[0].to_string();
-                    current_table = parts[1].to_string();
-                }
-            }
-        } else if trimmed.starts_with("chain ") {
-            if let Some(brace_idx) = trimmed.find('{') {
-                let chain_part = trimmed[6..brace_idx].trim();
-                current_chain = chain_part.to_string();
-            }
-        } else if trimmed.contains("comment \"flowcone\"") {
-            if let Some(idx) = trimmed.rfind("# handle ") {
-                let handle_str = &trimmed[idx + "# handle ".len()..];
-                if let Ok(h) = handle_str.trim().parse::<u64>()
-                    && !current_family.is_empty()
-                    && !current_table.is_empty()
-                    && !current_chain.is_empty()
-                {
-                    rules.push(RuleToDelete {
-                        family: current_family.clone(),
-                        table: current_table.clone(),
-                        chain: current_chain.clone(),
-                        handle: h,
-                    });
-                }
-            }
-        } else if trimmed == "}" {
-            current_chain.clear();
-        }
-    }
-    rules
+    chain_lines(ruleset_output)
+        .filter(|(_, _, _, line)| line.contains(r#"comment "flowcone""#))
+        .filter_map(|(family, table, chain, line)| {
+            let (_, handle) = line.rsplit_once("# handle ")?;
+            Some(RuleToDelete {
+                family: family.into(),
+                table: table.into(),
+                chain: chain.into(),
+                handle: handle.trim().parse().ok()?,
+            })
+        })
+        .collect()
 }
 
 /// Run one nft transaction (`nft -f -` applies the file as one batch).
