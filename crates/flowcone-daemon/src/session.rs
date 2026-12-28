@@ -454,6 +454,17 @@ struct GcWorkQueue {
 }
 
 impl GcWorkQueue {
+    // Recovered slots and heap hints share the same admission limit.
+    fn remaining_candidates(&self) -> usize {
+        GC_EXPIRY_MAX_PER_TICK.saturating_sub(self.stage_a.len())
+    }
+
+    fn retirement_count(&self, operations_used: usize) -> usize {
+        // Reserve one release for every retirement after the grace period.
+        let pairs = (GC_MAX_OPERATIONS_PER_TICK - operations_used) / 2;
+        self.stage_a.len().min(pairs).min(GC_EXPIRY_MAX_PER_TICK)
+    }
+
     fn enqueue(&mut self, request: GcRequest) {
         if let std::collections::hash_map::Entry::Vacant(entry) =
             self.pending.entry((request.family, request.token))
@@ -849,11 +860,6 @@ fn select_expired<K: Copy>(
     }
     selected.sort_unstable_by_key(|request| (request.family, request.token));
     selected.dedup_by_key(|request| (request.family, request.token));
-}
-#[cfg(test)]
-fn gc_batch_budget(fragment_candidates: usize) -> (usize, usize) {
-    let fragments = fragment_candidates.min(GC_EXPIRY_MAX_PER_TICK);
-    (fragments, (GC_MAX_OPERATIONS_PER_TICK - fragments) / 2)
 }
 fn request(
     family: u32,
@@ -1288,7 +1294,7 @@ impl SessionManager {
         ];
         let total: usize = families.iter().map(|(_, n)| *n as usize).sum();
         for _ in 0..GC_MAX_OPERATIONS_PER_TICK {
-            if cursor >= total || self.gc_work.stage_a.len() >= GC_EXPIRY_MAX_PER_TICK {
+            if cursor >= total || self.gc_work.remaining_candidates() == 0 {
                 break;
             }
             let mut local = cursor;
@@ -1454,7 +1460,7 @@ impl SessionManager {
         {
             return;
         }
-        let budget = (GC_EXPIRY_MAX_PER_TICK - self.gc_work.stage_a.len()) / 2;
+        let budget = self.gc_work.remaining_candidates() / 2;
         let mut selected = std::mem::take(&mut self.selected_requests);
         let mut heap = std::mem::take(&mut self.heap4);
         let mut lost = std::mem::take(&mut self.lost_notifications);
@@ -1475,7 +1481,7 @@ impl SessionManager {
         for request in selected.drain(..) {
             self.gc_work.enqueue(request);
         }
-        let budget = GC_EXPIRY_MAX_PER_TICK - self.gc_work.stage_a.len();
+        let budget = self.gc_work.remaining_candidates();
         let mut heap = std::mem::take(&mut self.heap6);
         let mut lost = std::mem::take(&mut self.lost_notifications);
         select_expired(
@@ -1627,12 +1633,7 @@ impl SessionManager {
             eprintln!("flowcone: arena publisher recovery postponed: {e}");
             return (swept[0], swept[1], true);
         }
-        let count = self
-            .gc_work
-            .stage_a
-            .len()
-            .min((GC_MAX_OPERATIONS_PER_TICK - ops) / 2)
-            .min(GC_EXPIRY_MAX_PER_TICK);
+        let count = self.gc_work.retirement_count(ops);
         for offset in (0..count).step_by(flowcone_common::GC_BATCH_CAPACITY) {
             let len = (count - offset).min(flowcone_common::GC_BATCH_CAPACITY);
             let mut requests = std::mem::take(&mut self.batch_requests);
@@ -2158,41 +2159,78 @@ mod gc_preparation_tests {
 
     #[test]
     fn recovery_and_fragment_backlogs_drain_with_normal_operation_budget() {
-        let mut heap4 = (0..4096).map(|key| expiry(1, key, 11)).collect();
-        let mut heap6 = (0..4096).map(|key| expiry(1, key, 12)).collect();
+        let mut heap4 = (1..=4096)
+            .map(|key| expiry(1, key, 11))
+            .collect::<BinaryHeap<_>>();
+        let mut heap6 = (1..=4096)
+            .map(|key| expiry(1, key, 12))
+            .collect::<BinaryHeap<_>>();
         let mut fragments = 4096;
         let mut total = 0;
-        loop {
-            let (batch, budget) = gc_batch_budget(fragments);
-            let (mut selected4, mut selected6) = (Vec::new(), Vec::new());
-            select_expired(
-                &mut heap4,
-                &mut false,
-                &mut selected4,
-                10,
-                budget,
-                |key, port| Some(hint(*key, port, 1)),
-            );
-            select_expired(
-                &mut heap6,
-                &mut false,
-                &mut selected6,
-                10,
-                budget,
-                |key, port| Some(hint(*key, port, 1)),
-            );
-            let operations = selected4.len() + selected6.len() + batch;
-            if operations == 0 {
-                break;
+        let mut work = GcWorkQueue::default();
+        let mut selected = Vec::new();
+        while fragments > 0 || !heap4.is_empty() || !heap6.is_empty() {
+            // A dense first scan leaves no room for hints. Subsequent sparse
+            // scans leave an odd number of slots to share between families.
+            let recovered = if total == 0 {
+                GC_EXPIRY_MAX_PER_TICK
+            } else {
+                341
+            };
+            for _ in 0..fragments.min(recovered as u32) {
+                let mut req = hint(fragments, 11, 1).0;
+                req.family = GC_FAMILY_FRAG_IN4;
+                work.enqueue(req);
+                fragments -= 1;
             }
-            assert!(operations <= GC_MAX_OPERATIONS_PER_TICK);
-            assert!(batch <= GC_EXPIRY_MAX_PER_TICK);
-            fragments -= batch;
-            total += operations;
+            for (family, heap) in [(4, &mut heap4), (6, &mut heap6)] {
+                let mut budget = work.remaining_candidates();
+                if family == 4 {
+                    budget /= 2;
+                }
+                select_expired(heap, &mut false, &mut selected, 10, budget, |key, port| {
+                    let (mut req, deadline) = hint(*key, port, 1);
+                    req.family = family;
+                    Some((req, deadline))
+                });
+                for req in selected.drain(..) {
+                    work.enqueue(req);
+                }
+            }
+            let count = work.retirement_count(0);
+            assert!(count > 0, "pending work must make progress");
+            assert_eq!(count, work.stage_a.len());
+            assert!(2 * count <= GC_MAX_OPERATIONS_PER_TICK);
+            for _ in 0..count {
+                let request = work.stage_a.pop_front().unwrap();
+                work.complete(&request);
+            }
+            assert!(work.pending.is_empty());
+            total += count;
+            if total == GC_EXPIRY_MAX_PER_TICK {
+                assert_eq!((heap4.len(), heap6.len()), (4096, 4096));
+            }
         }
         assert_eq!(total, 4096 * 3);
-        assert!(heap4.is_empty() && heap6.is_empty());
-        assert_eq!(fragments, 0);
+    }
+
+    #[test]
+    fn retry_backlog_reserves_releases_after_prior_work() {
+        let mut work = GcWorkQueue::default();
+        for key in 1..=GC_EXPIRY_MAX_PER_TICK as u32 + 1 {
+            let request = hint(key, 11, 1).0;
+            work.enqueue(request);
+            work.enqueue(request);
+        }
+        assert_eq!(work.stage_a.len(), GC_EXPIRY_MAX_PER_TICK + 1);
+        assert_eq!(work.remaining_candidates(), 0);
+        assert_eq!(work.retirement_count(0), GC_EXPIRY_MAX_PER_TICK);
+        for left in [0, 1, 2, 3, 127, 128] {
+            assert_eq!(
+                work.retirement_count(GC_MAX_OPERATIONS_PER_TICK - left),
+                left / 2
+            );
+        }
     }
 
     #[test]
