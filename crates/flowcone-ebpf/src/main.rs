@@ -28,8 +28,8 @@ use flowcone_common::{
 
 use engine::{
     fixup_csum_v4, fixup_csum_v6, fixup_l3_id_v4, fixup_l3_v4, get_or_create_mapping_v4,
-    get_or_create_mapping_v6, ipv6_addr_diff, is_short_lived_port, lookup_inbound_v4,
-    lookup_inbound_v6, lookup_outbound_v4, lookup_outbound_v6, now_sec, replace_ipv6_pseudo_csum,
+    get_or_create_mapping_v6, is_short_lived_port, lookup_inbound_v4, lookup_inbound_v6,
+    lookup_outbound_v4, lookup_outbound_v6, now_sec, replace_ipv6_pseudo_csum,
 };
 use parsing::{
     FragExtHdr, Ipv4Hdr, Ipv6Hdr, Ipv6L4, L2Info, UdpHdr, bypass_special_udp4, bypass_special_udp6,
@@ -275,31 +275,8 @@ pub static LOCAL_PORT_CACHE_V6: PerCpuArray<PerCpuPortCache> = PerCpuArray::with
 #[inline(always)]
 fn signal_fragment_pressure() {
     engine::report_gc_retry();
-    if let Some(p) = PORT_FLAGS.get_ptr_mut(0) {
-        unsafe {
-            if core::ptr::read_volatile(p) != 0 {
-                return;
-            }
-            let mut prev = 0u32;
-            core::arch::asm!(
-                "w0 = cmpxchg32_32({p} + 0, w0, w2)",
-                p = in(reg) p,
-                inout("r0") prev,
-                in("r2") 1u32,
-                options(nostack),
-            );
-            if prev == 0 {
-                engine::push_event_v4(
-                    &EndpointKey4 {
-                        ip: 0,
-                        port: 0,
-                        _pad: 0,
-                    },
-                    0,
-                    0x8000,
-                );
-            }
-        }
+    if engine::claim_pressure_notification() {
+        engine::push_port_exhausted_v4();
     }
 }
 
@@ -533,7 +510,7 @@ fn ingress_v4(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
         let new_dst_ip = unsafe { (*target).ip };
         let new_dst_port = unsafe { (*target).port };
         let now = now_sec();
-        if !engine::refresh_inbound_v4(target, now, cfg.timeout_sec) {
+        if !engine::refresh_inbound(target, now, cfg.timeout_sec) {
             return TC_ACT_UNSPEC;
         }
 
@@ -617,7 +594,7 @@ fn ingress_v6(ctx: &TcContext, cfg: &GlobalConfig, ip_rel: usize) -> i32 {
         copy_ipv6(&mut new_dst_ip, unsafe { &(*target).ip });
         let new_dst_port = unsafe { (*target).port };
         let now = now_sec();
-        if !engine::refresh_inbound_v6(target, now, cfg.timeout_sec) {
+        if !engine::refresh_inbound(target, now, cfg.timeout_sec) {
             return TC_ACT_UNSPEC;
         }
 
@@ -1122,18 +1099,16 @@ pub fn flowcone_frag_v6_ingress(ctx: TcContext) -> i32 {
 
     if offset != 0 {
         if let Some(v) = fragments::tail_in6(&key, now) {
+            let mark = get_mark(&ctx);
+            // Keep CHECKSUM_COMPLETE valid when rewriting the address.
+            if ctx
+                .skb
+                .store(ip_rel + 24, &v.ip, BPF_F_RECOMPUTE_CSUM as u64)
+                .is_err()
             {
-                let mark = get_mark(&ctx);
-                // Keep CHECKSUM_COMPLETE valid when rewriting the address.
-                if ctx
-                    .skb
-                    .store(ip_rel + 24, &v.ip, BPF_F_RECOMPUTE_CSUM as u64)
-                    .is_err()
-                {
-                    return TC_ACT_SHOT;
-                }
-                ctx.skb.set_mark(mark | cfg.flowcone_mark);
+                return TC_ACT_SHOT;
             }
+            ctx.skb.set_mark(mark | cfg.flowcone_mark);
         }
         return TC_ACT_UNSPEC;
     }
@@ -1244,7 +1219,7 @@ pub fn flowcone_frag_v6_ingress_first(ctx: TcContext) -> i32 {
     let mut new_dst_ip = [0u8; 16];
     copy_ipv6(&mut new_dst_ip, unsafe { &(*target).ip });
     let new_dst_port = unsafe { (*target).port };
-    if !engine::refresh_inbound_v6(target, now, cfg.timeout_sec) {
+    if !engine::refresh_inbound(target, now, cfg.timeout_sec) {
         return TC_ACT_UNSPEC;
     }
     if more {
@@ -1619,19 +1594,16 @@ pub fn flowcone_frag_v4_ingress(ctx: TcContext) -> i32 {
 
     if offset != 0 {
         if let Some(v) = fragments::tail_in4(&key, now) {
-            {
-                let old = dst_addr;
-                let Some(iph) = (unsafe { parse_header_ref_mut::<Ipv4Hdr>(ip_off, data_end) })
-                else {
-                    return TC_ACT_UNSPEC;
-                };
-                iph.dst_addr = v.ip;
-                if !fixup_l3_v4(&ctx, ip_rel, old, v.ip) {
-                    return TC_ACT_SHOT;
-                }
-                let mark = get_mark(&ctx);
-                ctx.skb.set_mark(mark | cfg.flowcone_mark);
+            let old = dst_addr;
+            let Some(iph) = (unsafe { parse_header_ref_mut::<Ipv4Hdr>(ip_off, data_end) }) else {
+                return TC_ACT_UNSPEC;
+            };
+            iph.dst_addr = v.ip;
+            if !fixup_l3_v4(&ctx, ip_rel, old, v.ip) {
+                return TC_ACT_SHOT;
             }
+            let mark = get_mark(&ctx);
+            ctx.skb.set_mark(mark | cfg.flowcone_mark);
         }
         return TC_ACT_UNSPEC;
     }
@@ -1659,7 +1631,7 @@ pub fn flowcone_frag_v4_ingress(ctx: TcContext) -> i32 {
     };
     let new_dst_ip = unsafe { (*target).ip };
     let new_dst_port = unsafe { (*target).port };
-    if !engine::refresh_inbound_v4(target, now, cfg.timeout_sec) {
+    if !engine::refresh_inbound(target, now, cfg.timeout_sec) {
         return TC_ACT_UNSPEC;
     }
     let value = FragValue4 {
@@ -2142,7 +2114,7 @@ pub fn flowcone_icmp_target(ctx: TcContext) -> i32 {
     let new_ip = unsafe { (*target).ip };
     let new_port = unsafe { (*target).port };
     let now = now_sec();
-    if !engine::refresh_inbound_v4(target, now, cfg.timeout_sec) {
+    if !engine::refresh_inbound(target, now, cfg.timeout_sec) {
         return TC_ACT_UNSPEC;
     }
 
@@ -2366,16 +2338,12 @@ struct Icmp6CsumUpdate<'a> {
 #[inline(never)]
 fn update_icmpv6_csums(ctx: &TcContext, u: &Icmp6CsumUpdate<'_>) -> bool {
     if u.outer_changed {
-        let Some(outer_diff) = ipv6_addr_diff(u.old_outer_ip, u.new_outer_ip) else {
-            return false;
-        };
+        let outer_diff = flowcone_common::ipv6_checksum_diff(u.old_outer_ip, u.new_outer_ip);
         if !replace_ipv6_pseudo_csum(ctx, u.icmp_csum_off, outer_diff, 0) {
             return false;
         }
     }
-    let Some(emb_diff) = ipv6_addr_diff(u.old_emb_ip, u.new_emb_ip) else {
-        return false;
-    };
+    let emb_diff = flowcone_common::ipv6_checksum_diff(u.old_emb_ip, u.new_emb_ip);
     ctx.skb
         .l4_csum_replace(u.icmp_csum_off, 0, emb_diff as u64, 0)
         .is_ok()
@@ -2491,7 +2459,7 @@ pub fn flowcone_icmp6_target(ctx: TcContext) -> i32 {
     copy_ipv6(&mut new_ip, unsafe { &(*target).ip });
     let new_port = unsafe { (*target).port };
     let now = now_sec();
-    if !engine::refresh_inbound_v6(target, now, cfg.timeout_sec) {
+    if !engine::refresh_inbound(target, now, cfg.timeout_sec) {
         return TC_ACT_UNSPEC;
     }
 
