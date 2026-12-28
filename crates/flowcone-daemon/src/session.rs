@@ -799,21 +799,6 @@ pub struct SessionMaps {
     pub port_flags: Array<MapData, u32>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ExpiryStep {
-    Keep { deadline: u32 },
-    Drop,
-}
-#[cfg_attr(not(test), allow(dead_code))]
-fn expiry_step(now: u32, timeout: u32, seen: Option<u32>) -> ExpiryStep {
-    match seen {
-        Some(last) if now.saturating_sub(last) <= timeout => ExpiryStep::Keep {
-            deadline: last.saturating_add(timeout),
-        },
-        _ => ExpiryStep::Drop,
-    }
-}
 fn schedule_family<K>(
     heap: &mut BinaryHeap<Expiry<K>>,
     lost: &mut bool,
@@ -870,10 +855,6 @@ fn gc_batch_budget(fragment_candidates: usize) -> (usize, usize) {
     let fragments = fragment_candidates.min(GC_EXPIRY_MAX_PER_TICK);
     (fragments, (GC_MAX_OPERATIONS_PER_TICK - fragments) / 2)
 }
-#[cfg(test)]
-fn fragment_expired(now: u32, last_seen: u32) -> bool {
-    now.saturating_sub(last_seen) > FRAG_TIMEOUT_SEC
-}
 fn request(
     family: u32,
     index: u16,
@@ -902,16 +883,31 @@ fn request(
         _pad: 0,
     }
 }
-fn deadline(header: u64, seen: u32, state: u32, timeout: u32, now: u32) -> Option<u32> {
-    match arena_phase(header) {
-        ARENA_FREE => None,
-        ARENA_ACTIVE => Some(seen.saturating_add(if state & LEASE_LONG_LIVED != 0 {
-            timeout
-        } else {
-            flowcone_common::DEFAULT_SHORT_LIVED_TIMEOUT_SEC
-        })),
-        _ => Some(now.saturating_sub(1)),
+
+fn snapshot_deadline(
+    family: u32,
+    header: u64,
+    seen: u32,
+    state: u32,
+    timeout: u32,
+    now: u32,
+) -> Option<u32> {
+    let phase = arena_phase(header);
+    if arena_generation(header) == 0 || phase == ARENA_FREE {
+        return None;
     }
+    // An unfinished publication or retirement needs recovery, not a fresh lease.
+    if phase != ARENA_ACTIVE || state & LEASE_PHASE_MASK != LEASE_ACTIVE {
+        return Some(now.saturating_sub(1));
+    }
+    let ttl = if family > 6 {
+        FRAG_TIMEOUT_SEC
+    } else if state & LEASE_LONG_LIVED != 0 {
+        timeout
+    } else {
+        DEFAULT_SHORT_LIVED_TIMEOUT_SEC
+    };
+    Some(seen.saturating_add(ttl))
 }
 
 impl SessionManager {
@@ -1261,18 +1257,8 @@ impl SessionManager {
             }
             _ => return Ok(None),
         };
-        if arena_generation(header) == 0 || arena_phase(header) == ARENA_FREE {
+        let Some(d) = snapshot_deadline(family, header, seen, state, timeout, now) else {
             return Ok(None);
-        }
-        let d = if arena_phase(header) != ARENA_ACTIVE || state & LEASE_PHASE_MASK != LEASE_ACTIVE {
-            now.saturating_sub(1)
-        } else if family > 6 {
-            seen.saturating_add(FRAG_TIMEOUT_SEC)
-        } else {
-            match deadline(header, seen, state, timeout, now) {
-                Some(d) => d,
-                None => return Ok(None),
-            }
         };
         Ok(Some((
             request(
@@ -1287,9 +1273,6 @@ impl SessionManager {
             d,
             seen,
         )))
-    }
-    fn enqueue(&mut self, r: GcRequest) {
-        self.gc_work.enqueue(r);
     }
     fn scan_recovery(&mut self, now: u32, timeout: u32) {
         let Some(mut cursor) = self.recovery_cursor else {
@@ -1323,7 +1306,7 @@ impl SessionManager {
                 && let Some((r, d)) = self.snapshot(family, index, now, timeout)
             {
                 if d < now {
-                    self.enqueue(r);
+                    self.gc_work.enqueue(r);
                 } else if family > 6 {
                     // A pressure scan must revisit live fragments at expiry,
                     // rather than requiring the next packet to trigger GC.
@@ -1490,7 +1473,7 @@ impl SessionManager {
         self.heap4 = heap;
         self.lost_notifications |= lost;
         for request in selected.drain(..) {
-            self.enqueue(request);
+            self.gc_work.enqueue(request);
         }
         let budget = GC_EXPIRY_MAX_PER_TICK - self.gc_work.stage_a.len();
         let mut heap = std::mem::take(&mut self.heap6);
@@ -1510,7 +1493,7 @@ impl SessionManager {
         self.heap6 = heap;
         self.lost_notifications |= lost;
         for request in selected.drain(..) {
-            self.enqueue(request);
+            self.gc_work.enqueue(request);
         }
         self.selected_requests = selected;
     }
@@ -2213,17 +2196,60 @@ mod gc_preparation_tests {
     }
 
     #[test]
+    fn snapshot_deadlines_distinguish_empty_slots_from_zero_timestamps() {
+        use flowcone_common::{LEASE_RETIRED, arena_header};
+        let active = arena_header(1, ARENA_ACTIVE, 0);
+        let long = LEASE_ACTIVE | LEASE_LONG_LIVED;
+        for family in [4, 6] {
+            for (now, seen, expected) in [
+                (0, 0, 120),
+                (10, 0, 120),
+                (120, 0, 120),
+                (130, 0, 120),
+                (200, 100, 220),
+                (230, 100, 220),
+            ] {
+                let d = snapshot_deadline(family, active, seen, long, 120, now).unwrap();
+                assert_eq!(d, expected);
+                let mut heap = BinaryHeap::from([expiry(d, 1, 11)]);
+                let mut selected = Vec::new();
+                select_expired(&mut heap, &mut false, &mut selected, now, 1, |key, port| {
+                    Some(hint(*key, port, d))
+                });
+                assert_eq!(selected.len(), usize::from(now > expected));
+            }
+            let deadline = |header, state| snapshot_deadline(family, header, 0, state, 120, 10);
+            assert_eq!(deadline(arena_header(0, ARENA_ACTIVE, 0), long), None);
+            assert_eq!(deadline(arena_header(1, ARENA_FREE, 0), long), None);
+            assert_eq!(
+                deadline(active, LEASE_ACTIVE),
+                Some(DEFAULT_SHORT_LIVED_TIMEOUT_SEC)
+            );
+            assert_eq!(deadline(active, LEASE_RETIRED), Some(9));
+            for phase in [ARENA_INITIALIZING, ARENA_RETIRED] {
+                assert_eq!(deadline(arena_header(1, phase, 0), long), Some(9));
+            }
+        }
+    }
+
+    #[test]
     fn fragment_cutoff_preserves_boundary_and_concurrent_refreshes() {
-        let cutoff = 100;
-        assert!(fragment_expired(cutoff, 89));
-        assert!(!fragment_expired(cutoff, 90));
-        assert!(!fragment_expired(cutoff, 100));
-        assert!(!fragment_expired(cutoff, 101));
-        // A refreshed timestamp must no longer be selected for expiry.
-        assert!(!fragment_expired(cutoff, 99));
-        // An unchanged timestamp remains expired at every later cutoff.
-        for tail_now in cutoff..=200 {
-            assert!(fragment_expired(tail_now, 89));
+        let active = flowcone_common::arena_header(1, ARENA_ACTIVE, 0);
+        for family in [
+            GC_FAMILY_FRAG_IN4,
+            GC_FAMILY_FRAG_OUT4,
+            GC_FAMILY_FRAG_IN6,
+            GC_FAMILY_FRAG_OUT6,
+        ] {
+            let expired = |now, seen| {
+                snapshot_deadline(family, active, seen, LEASE_ACTIVE, 120, now).unwrap() < now
+            };
+            for seen in [90, 99, 100, 101] {
+                assert!(!expired(100, seen));
+            }
+            for now in 100..=200 {
+                assert!(expired(now, 89));
+            }
         }
     }
 }
@@ -2348,7 +2374,7 @@ mod bitmap_protocol_tests {
 
 #[cfg(test)]
 mod port_parser_tests {
-    use super::{ExpiryStep, LocalUdpScanner, expiry_step, parse_proc_udp_ports, reserved_delta};
+    use super::{LocalUdpScanner, parse_proc_udp_ports, reserved_delta};
 
     #[test]
     fn test_reserved_delta_tracks_started_and_stopped_services() {
@@ -2357,21 +2383,6 @@ mod port_parser_tests {
         let (added, removed) = reserved_delta(&previous, &current);
         assert_eq!(added, vec![60000]);
         assert_eq!(removed, vec![5353]);
-    }
-
-    #[test]
-    fn test_expiry_step_treats_zero_as_a_valid_timestamp() {
-        let cases = [
-            (10, 120, Some(0), ExpiryStep::Keep { deadline: 120 }),
-            (0, 120, Some(0), ExpiryStep::Keep { deadline: 120 }),
-            (130, 120, Some(0), ExpiryStep::Drop),
-            (200, 120, Some(100), ExpiryStep::Keep { deadline: 220 }),
-            (230, 120, Some(100), ExpiryStep::Drop),
-            (10, 120, None, ExpiryStep::Drop),
-        ];
-        for (now, timeout, seen, want) in cases {
-            assert_eq!(expiry_step(now, timeout, seen), want);
-        }
     }
 
     #[test]
