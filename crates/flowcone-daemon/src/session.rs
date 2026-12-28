@@ -460,6 +460,12 @@ impl GcWorkQueue {
         GC_EXPIRY_MAX_PER_TICK.saturating_sub(self.stage_a.len())
     }
 
+    fn expiry_budget(&self, family: u32) -> usize {
+        // IPv4 runs first; IPv6 can use every slot still free after deduplication.
+        let free = self.remaining_candidates();
+        if family == 4 { free / 2 } else { free }
+    }
+
     fn retirement_count(&self, operations_used: usize) -> usize {
         // Reserve one release for every retirement after the grace period.
         let pairs = (GC_MAX_OPERATIONS_PER_TICK - operations_used) / 2;
@@ -1419,15 +1425,37 @@ impl SessionManager {
             let _ = self.gc_flags.set(0, &0, 0);
         }
         self.scan_recovery(now, timeout);
-        if !self.heap4.peek().is_some_and(|e| e.deadline < now)
-            && !self.heap6.peek().is_some_and(|e| e.deadline < now)
-        {
+        self.admit_expired(
+            now,
+            timeout,
+            4,
+            |s| &mut s.heap4,
+            |r, k| r.ip[..4] == k.ip.to_ne_bytes() && r.port == k.port,
+        );
+        self.admit_expired(
+            now,
+            timeout,
+            6,
+            |s| &mut s.heap6,
+            |r, k| r.ip == k.ip && r.port == k.port,
+        );
+    }
+
+    fn admit_expired<K: Copy>(
+        &mut self,
+        now: u32,
+        timeout: u32,
+        family: u32,
+        queue: impl Fn(&mut Self) -> &mut BinaryHeap<Expiry<K>>,
+        matches: impl Fn(&GcRequest, &K) -> bool,
+    ) {
+        let budget = self.gc_work.expiry_budget(family);
+        if budget == 0 || queue(self).peek().is_none_or(|e| e.deadline >= now) {
             return;
         }
-        let budget = self.gc_work.remaining_candidates() / 2;
+        let mut heap = std::mem::take(queue(self));
         let mut selected = std::mem::take(&mut self.selected_requests);
-        let mut heap = std::mem::take(&mut self.heap4);
-        let mut lost = std::mem::take(&mut self.lost_notifications);
+        let mut lost = false;
         select_expired(
             &mut heap,
             &mut lost,
@@ -1435,32 +1463,11 @@ impl SessionManager {
             now,
             budget,
             |key, port| {
-                let (r, d) = self.snapshot(4, u32::from(port), now, timeout)?;
-                let matches = r.ip[..4] == key.ip.to_ne_bytes() && r.port == key.port;
-                matches.then_some((r, d))
+                let (r, d) = self.snapshot(family, u32::from(port), now, timeout)?;
+                matches(&r, key).then_some((r, d))
             },
         );
-        self.heap4 = heap;
-        self.lost_notifications |= lost;
-        for request in selected.drain(..) {
-            self.gc_work.enqueue(request);
-        }
-        let budget = self.gc_work.remaining_candidates();
-        let mut heap = std::mem::take(&mut self.heap6);
-        let mut lost = std::mem::take(&mut self.lost_notifications);
-        select_expired(
-            &mut heap,
-            &mut lost,
-            &mut selected,
-            now,
-            budget,
-            |key, port| {
-                let (r, d) = self.snapshot(6, u32::from(port), now, timeout)?;
-                let matches = r.ip == key.ip && r.port == key.port;
-                matches.then_some((r, d))
-            },
-        );
-        self.heap6 = heap;
+        *queue(self) = heap;
         self.lost_notifications |= lost;
         for request in selected.drain(..) {
             self.gc_work.enqueue(request);
@@ -2158,10 +2165,7 @@ mod gc_preparation_tests {
                 fragments -= 1;
             }
             for (family, heap) in [(4, &mut heap4), (6, &mut heap6)] {
-                let mut budget = work.remaining_candidates();
-                if family == 4 {
-                    budget /= 2;
-                }
+                let budget = work.expiry_budget(family);
                 select_expired(heap, &mut false, &mut selected, 10, budget, |key, port| {
                     let (mut req, deadline) = hint(*key, port, 1);
                     req.family = family;
@@ -2183,6 +2187,8 @@ mod gc_preparation_tests {
             total += count;
             if total == GC_EXPIRY_MAX_PER_TICK {
                 assert_eq!((heap4.len(), heap6.len()), (4096, 4096));
+            } else if total == 2 * GC_EXPIRY_MAX_PER_TICK {
+                assert_eq!((heap4.len(), heap6.len()), (4096 - 341, 4096 - 342));
             }
         }
         assert_eq!(total, 4096 * 3);
