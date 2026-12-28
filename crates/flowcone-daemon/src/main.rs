@@ -19,14 +19,12 @@ mod polling_fallback_tests;
 mod quiescence;
 mod session;
 
-use aya::maps::{Array, HashMap, MapData, RingBuf};
 use aya::{Ebpf, EbpfError, EbpfLoader, VerifierLogLevel};
 use config::CliAction;
 use data_plane::{AttachmentError, DataPlane};
 use firewall::FirewallManager;
 use flowcone_common::{
-    ARENA_READ_CAS, ARENA_READ_STANDARD_ACQUIRE, ARENA_READ_X86_TSO, EndpointKey4, EndpointKey6,
-    FragArena4, FragArena6, FragKey4, FragKey6, GlobalConfig, PortArena4, PortArena6,
+    ARENA_READ_CAS, ARENA_READ_STANDARD_ACQUIRE, ARENA_READ_X86_TSO, GlobalConfig,
 };
 use session::{ApplyStatus, LocalUdpScanner, SessionManager, SessionMaps};
 use std::io::BufRead;
@@ -59,13 +57,39 @@ const PERIODIC_COALESCE_SLACK: Duration = Duration::from_millis(500);
 /// Backoff before retrying transient firewall/attach failures.
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
-macro_rules! take_map {
-    ($bpf:expr, $name:literal, $ty:ty) => {
-        <$ty>::try_from(
-            $bpf.take_map($name)
-                .ok_or(concat!("map ", $name, " not found"))?,
-        )?
+fn take_session_maps(bpf: &mut Ebpf) -> Result<SessionMaps, Box<dyn std::error::Error>> {
+    let mut take = |name: &str| {
+        bpf.take_map(name)
+            .ok_or_else(|| format!("map {name} not found"))
     };
+    Ok(SessionMaps {
+        config_map: take("CONFIG")?.try_into()?,
+        active_map: take("ACTIVE_CONFIG")?.try_into()?,
+        ob_map4: take("OUTBOUND_BINDINGS_V4")?.try_into()?,
+        port_arena4: take("PORT_ARENA_V4")?.try_into()?,
+        frag_in4: take("FRAG_IN_V4")?.try_into()?,
+        frag_arena_in4: take("FRAG_ARENA_IN_V4")?.try_into()?,
+        frag_bitmap_in4: take("FRAG_BITMAP_IN_V4")?.try_into()?,
+        frag_out4: take("FRAG_OUT_V4")?.try_into()?,
+        frag_arena_out4: take("FRAG_ARENA_OUT_V4")?.try_into()?,
+        frag_bitmap_out4: take("FRAG_BITMAP_OUT_V4")?.try_into()?,
+        ob_map6: take("OUTBOUND_BINDINGS_V6")?.try_into()?,
+        port_arena6: take("PORT_ARENA_V6")?.try_into()?,
+        frag_in6: take("FRAG_IN_V6")?.try_into()?,
+        frag_arena_in6: take("FRAG_ARENA_IN_V6")?.try_into()?,
+        frag_bitmap_in6: take("FRAG_BITMAP_IN_V6")?.try_into()?,
+        frag_out6: take("FRAG_OUT_V6")?.try_into()?,
+        frag_arena_out6: take("FRAG_ARENA_OUT_V6")?.try_into()?,
+        frag_bitmap_out6: take("FRAG_BITMAP_OUT_V6")?.try_into()?,
+        events4: take("SESSION_EVENTS_V4")?.try_into()?,
+        events6: take("SESSION_EVENTS_V6")?.try_into()?,
+        gc_flags: take("GC_FLAGS")?.try_into()?,
+        bitmap_even4: take("BITMAP_EVEN_V4")?.try_into()?,
+        bitmap_odd4: take("BITMAP_ODD_V4")?.try_into()?,
+        bitmap_even6: take("BITMAP_EVEN_V6")?.try_into()?,
+        bitmap_odd6: take("BITMAP_ODD_V6")?.try_into()?,
+        port_flags: take("PORT_FLAGS")?.try_into()?,
+    })
 }
 
 static EBPF_BYTES: &[u8] =
@@ -662,34 +686,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let bpf = data_plane.bpf_mut();
         let gc = gc::GcRunner::new(bpf)?;
         SessionManager::new(
-            SessionMaps {
-                config_map: take_map!(bpf, "CONFIG", Array<MapData, GlobalConfig>),
-                active_map: take_map!(bpf, "ACTIVE_CONFIG", Array<MapData, u32>),
-                ob_map4: take_map!(bpf, "OUTBOUND_BINDINGS_V4", HashMap<MapData, EndpointKey4, u64>),
-                port_arena4: take_map!(bpf, "PORT_ARENA_V4", Array<MapData, PortArena4>),
-                frag_in4: take_map!(bpf, "FRAG_IN_V4", HashMap<MapData, FragKey4, u64>),
-                frag_arena_in4: take_map!(bpf, "FRAG_ARENA_IN_V4", Array<MapData, FragArena4>),
-                frag_bitmap_in4: take_map!(bpf, "FRAG_BITMAP_IN_V4", Array<MapData, u64>),
-                frag_out4: take_map!(bpf, "FRAG_OUT_V4", HashMap<MapData, FragKey4, u64>),
-                frag_arena_out4: take_map!(bpf, "FRAG_ARENA_OUT_V4", Array<MapData, FragArena4>),
-                frag_bitmap_out4: take_map!(bpf, "FRAG_BITMAP_OUT_V4", Array<MapData, u64>),
-                ob_map6: take_map!(bpf, "OUTBOUND_BINDINGS_V6", HashMap<MapData, EndpointKey6, u64>),
-                port_arena6: take_map!(bpf, "PORT_ARENA_V6", Array<MapData, PortArena6>),
-                frag_in6: take_map!(bpf, "FRAG_IN_V6", HashMap<MapData, FragKey6, u64>),
-                frag_arena_in6: take_map!(bpf, "FRAG_ARENA_IN_V6", Array<MapData, FragArena6>),
-                frag_bitmap_in6: take_map!(bpf, "FRAG_BITMAP_IN_V6", Array<MapData, u64>),
-                frag_out6: take_map!(bpf, "FRAG_OUT_V6", HashMap<MapData, FragKey6, u64>),
-                frag_arena_out6: take_map!(bpf, "FRAG_ARENA_OUT_V6", Array<MapData, FragArena6>),
-                frag_bitmap_out6: take_map!(bpf, "FRAG_BITMAP_OUT_V6", Array<MapData, u64>),
-                events4: take_map!(bpf, "SESSION_EVENTS_V4", RingBuf<MapData>),
-                events6: take_map!(bpf, "SESSION_EVENTS_V6", RingBuf<MapData>),
-                gc_flags: take_map!(bpf, "GC_FLAGS", Array<MapData, u32>),
-                bitmap_even4: take_map!(bpf, "BITMAP_EVEN_V4", Array<MapData, u64>),
-                bitmap_odd4: take_map!(bpf, "BITMAP_ODD_V4", Array<MapData, u64>),
-                bitmap_even6: take_map!(bpf, "BITMAP_EVEN_V6", Array<MapData, u64>),
-                bitmap_odd6: take_map!(bpf, "BITMAP_ODD_V6", Array<MapData, u64>),
-                port_flags: take_map!(bpf, "PORT_FLAGS", Array<MapData, u32>),
-            },
+            take_session_maps(bpf)?,
             config.enable_v4,
             config.enable_v6,
             quiescence::BpfQuiescence::new()?,
@@ -698,8 +695,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut udp_scanner = LocalUdpScanner::new();
-    session_mgr.configure_port_pool(config.min_port, config.max_port);
-    session_mgr.init_port_pool(config.enable_v4, config.enable_v6);
+    session_mgr.init_port_pool(config.min_port, config.max_port);
 
     let initial_l2 = netlink::get_iface_l2_len(&config.iface);
     match initial_l2 {
@@ -902,11 +898,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if ev4_ready || ev6_ready {
             let now_sec = get_monotonic_coarse_sec();
-            let was_idle = session_mgr.is_idle();
             let drained = session_mgr.drain_events(now_sec, config.timeout_sec as u32);
-            if ((was_idle && !session_mgr.is_idle()) || drained > 0)
-                && gc_interval > gc_base_interval
-            {
+            if drained > 0 && gc_interval > gc_base_interval {
                 gc_interval = gc_base_interval;
             }
         }
@@ -1461,43 +1454,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aya::maps::IterableMap;
-
-    fn take_session_maps(bpf: &mut Ebpf) -> Result<SessionMaps, Box<dyn std::error::Error>> {
-        macro_rules! take {
-            ($name:literal, $ty:ty) => {
-                <$ty>::try_from(bpf.take_map($name).ok_or($name)?)?
-            };
-        }
-        Ok(SessionMaps {
-            config_map: take!("CONFIG", Array<MapData, GlobalConfig>),
-            active_map: take!("ACTIVE_CONFIG", Array<MapData, u32>),
-            ob_map4: take!("OUTBOUND_BINDINGS_V4", HashMap<MapData, EndpointKey4, u64>),
-            port_arena4: take!("PORT_ARENA_V4", Array<MapData, PortArena4>),
-            frag_in4: take!("FRAG_IN_V4", HashMap<MapData, FragKey4, u64>),
-            frag_arena_in4: take!("FRAG_ARENA_IN_V4", Array<MapData, FragArena4>),
-            frag_bitmap_in4: take!("FRAG_BITMAP_IN_V4", Array<MapData, u64>),
-            frag_out4: take!("FRAG_OUT_V4", HashMap<MapData, FragKey4, u64>),
-            frag_arena_out4: take!("FRAG_ARENA_OUT_V4", Array<MapData, FragArena4>),
-            frag_bitmap_out4: take!("FRAG_BITMAP_OUT_V4", Array<MapData, u64>),
-            ob_map6: take!("OUTBOUND_BINDINGS_V6", HashMap<MapData, EndpointKey6, u64>),
-            port_arena6: take!("PORT_ARENA_V6", Array<MapData, PortArena6>),
-            frag_in6: take!("FRAG_IN_V6", HashMap<MapData, FragKey6, u64>),
-            frag_arena_in6: take!("FRAG_ARENA_IN_V6", Array<MapData, FragArena6>),
-            frag_bitmap_in6: take!("FRAG_BITMAP_IN_V6", Array<MapData, u64>),
-            frag_out6: take!("FRAG_OUT_V6", HashMap<MapData, FragKey6, u64>),
-            frag_arena_out6: take!("FRAG_ARENA_OUT_V6", Array<MapData, FragArena6>),
-            frag_bitmap_out6: take!("FRAG_BITMAP_OUT_V6", Array<MapData, u64>),
-            events4: take!("SESSION_EVENTS_V4", RingBuf<MapData>),
-            events6: take!("SESSION_EVENTS_V6", RingBuf<MapData>),
-            gc_flags: take!("GC_FLAGS", Array<MapData, u32>),
-            bitmap_even4: take!("BITMAP_EVEN_V4", Array<MapData, u64>),
-            bitmap_odd4: take!("BITMAP_ODD_V4", Array<MapData, u64>),
-            bitmap_even6: take!("BITMAP_EVEN_V6", Array<MapData, u64>),
-            bitmap_odd6: take!("BITMAP_ODD_V6", Array<MapData, u64>),
-            port_flags: take!("PORT_FLAGS", Array<MapData, u32>),
-        })
-    }
+    use aya::maps::{Array, IterableMap, MapData};
+    use flowcone_common::{FragArena4, FragArena6, PortArena4, PortArena6};
 
     #[test]
     #[ignore = "requires root and disposable netns"]
@@ -1573,12 +1531,11 @@ mod tests {
             }
             let mut manager =
                 SessionManager::new(maps, true, true, quiescence::BpfQuiescence::new()?, gc)?;
-            manager.configure_port_pool(1024, 65535);
-            manager.init_port_pool(true, true);
+            manager.init_port_pool(1024, 65535);
             let mut samples = Vec::new();
             for _ in 0..33 {
                 let start = Instant::now();
-                manager.reconcile_for_test();
+                manager.rebuild_pools();
                 samples.push(start.elapsed().as_nanos());
             }
             samples.remove(0);
@@ -1613,6 +1570,9 @@ mod tests {
             );
             let mut manager =
                 SessionManager::new(maps, v4, v6, quiescence::BpfQuiescence::new()?, gc)?;
+            manager.init_port_pool(1024, 2047);
+            manager.rebuild_pools();
+            assert_eq!(manager.drain_events(100, 120), 0);
             assert_eq!(manager.recovery_scan_for_test(100, 120), (0, None));
         }
         Ok(())
@@ -1663,16 +1623,15 @@ mod tests {
         }
         let mut manager =
             SessionManager::new(maps, true, true, quiescence::BpfQuiescence::new()?, gc)?;
-        manager.configure_port_pool(1001, 1068);
-        manager.init_port_pool(true, true);
+        manager.init_port_pool(1001, 1068);
         for wrong in [0, u64::MAX] {
             for bitmap in &mut verify {
                 for word in 0..flowcone_common::PORT_BITMAP_SLOTS {
                     bitmap.set(word, &wrong, 0)?;
                 }
             }
-            manager.reconcile_for_test();
-            manager.reconcile_for_test();
+            manager.rebuild_pools();
+            manager.rebuild_pools();
             for port in 1001..=1068 {
                 let (even, word, mask) = port_to_bitmap_coords(port);
                 for family in [0, 2] {

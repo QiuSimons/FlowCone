@@ -393,28 +393,36 @@ fn reserved_delta(previous: &[u16], current: &[u16]) -> (Vec<u16>, Vec<u16>) {
     (added, removed)
 }
 
-enum FamilyBitmap {
-    Active(AtomicBitmap),
-    /// Retain map FDs for program relocation and execution.
+// Both parity maps have the same lifetime and are enabled as a pair.
+enum FamilyBitmaps {
+    Active {
+        even: AtomicBitmap,
+        odd: AtomicBitmap,
+    },
+    // Keep FDs for the disabled family without mapping its arrays.
     Disabled {
-        _array: Array<MapData, u64>,
+        _maps: [Array<MapData, u64>; 2],
     },
 }
 
-impl FamilyBitmap {
-    fn new(array: Array<MapData, u64>, enabled: bool) -> Result<Self, String> {
+impl FamilyBitmaps {
+    fn new(
+        even: Array<MapData, u64>,
+        odd: Array<MapData, u64>,
+        enabled: bool,
+    ) -> Result<Self, String> {
         if enabled {
-            AtomicBitmap::new(array).map(Self::Active)
+            Ok(Self::Active {
+                even: AtomicBitmap::new(even)?,
+                odd: AtomicBitmap::new(odd)?,
+            })
         } else {
-            Ok(Self::Disabled { _array: array })
+            Ok(Self::Disabled { _maps: [even, odd] })
         }
     }
 
-    fn as_mut(&mut self) -> Option<&mut AtomicBitmap> {
-        match self {
-            Self::Active(bitmap) => Some(bitmap),
-            Self::Disabled { .. } => None,
-        }
+    fn enabled(&self) -> bool {
+        matches!(self, Self::Active { .. })
     }
 }
 
@@ -751,13 +759,9 @@ pub struct SessionManager {
     events4: RingBuf<MapData>,
     events6: RingBuf<MapData>,
     gc_flags: Array<MapData, u32>,
-    bitmap_even4: FamilyBitmap,
-    bitmap_odd4: FamilyBitmap,
-    bitmap_even6: FamilyBitmap,
-    bitmap_odd6: FamilyBitmap,
+    bitmaps4: FamilyBitmaps,
+    bitmaps6: FamilyBitmaps,
     port_flags: Array<MapData, u32>,
-    pool_enable_v4: bool,
-    pool_enable_v6: bool,
     min_port: u16,
     max_port: u16,
     heap4: BinaryHeap<Expiry4>,
@@ -950,13 +954,9 @@ impl SessionManager {
             events4: m.events4,
             events6: m.events6,
             gc_flags: m.gc_flags,
-            bitmap_even4: FamilyBitmap::new(m.bitmap_even4, enable_v4)?,
-            bitmap_odd4: FamilyBitmap::new(m.bitmap_odd4, enable_v4)?,
-            bitmap_even6: FamilyBitmap::new(m.bitmap_even6, enable_v6)?,
-            bitmap_odd6: FamilyBitmap::new(m.bitmap_odd6, enable_v6)?,
+            bitmaps4: FamilyBitmaps::new(m.bitmap_even4, m.bitmap_odd4, enable_v4)?,
+            bitmaps6: FamilyBitmaps::new(m.bitmap_even6, m.bitmap_odd6, enable_v6)?,
             port_flags: m.port_flags,
-            pool_enable_v4: enable_v4,
-            pool_enable_v6: enable_v6,
             min_port: 0,
             max_port: 0,
             heap4: BinaryHeap::new(),
@@ -975,14 +975,6 @@ impl SessionManager {
     fn wake_allocator(&mut self, family: u32) {
         if let Err(e) = self.gc.advance_allocator_epoch(family) {
             eprintln!("flowcone: allocator wakeup: {e}");
-        }
-    }
-    pub fn configure_port_pool(&mut self, min: u16, max: u16) {
-        if min != 0 && min <= max && (self.min_port != min || self.max_port != max) {
-            self.min_port = min;
-            self.max_port = max;
-            self.wake_allocator(0);
-            self.wake_allocator(1);
         }
     }
     fn occupied<T: aya::Pod>(arena: &ArenaArray<T>, port: u16) -> bool {
@@ -1035,15 +1027,28 @@ impl SessionManager {
         }
         freed
     }
-    pub fn init_port_pool(&mut self, v4: bool, v6: bool) {
-        self.pool_enable_v4 = v4;
-        self.pool_enable_v6 = v6;
-        if v4 {
-            self.init_family4_pool();
+    pub fn init_port_pool(&mut self, min: u16, max: u16) {
+        if min == 0 || min > max {
+            return;
         }
-        if v6 {
-            self.init_family6_pool();
+        if (min, max) != (self.min_port, self.max_port) {
+            self.min_port = min;
+            self.max_port = max;
+            self.wake_allocator(0);
+            self.wake_allocator(1);
         }
+        Self::init_pool(
+            &self.port_arena4,
+            &mut self.bitmaps4,
+            self.min_port,
+            self.max_port,
+        );
+        Self::init_pool(
+            &self.port_arena6,
+            &mut self.bitmaps6,
+            self.min_port,
+            self.max_port,
+        );
     }
     fn reservations<T: aya::Pod>(
         arena: &ArenaArray<T>,
@@ -1089,8 +1094,7 @@ impl SessionManager {
         freed
     }
     pub fn apply_reserved_ports(&mut self, p4: Option<&[u16]>, p6: Option<&[u16]>) {
-        if let (Some(ports), Some(even), Some(odd)) =
-            (p4, self.bitmap_even4.as_mut(), self.bitmap_odd4.as_mut())
+        if let (Some(ports), FamilyBitmaps::Active { even, odd }) = (p4, &mut self.bitmaps4)
             && Self::reservations(
                 &self.port_arena4,
                 &mut self.reserved4_ports,
@@ -1103,8 +1107,7 @@ impl SessionManager {
         {
             self.wake_allocator(0);
         }
-        if let (Some(ports), Some(even), Some(odd)) =
-            (p6, self.bitmap_even6.as_mut(), self.bitmap_odd6.as_mut())
+        if let (Some(ports), FamilyBitmaps::Active { even, odd }) = (p6, &mut self.bitmaps6)
             && Self::reservations(
                 &self.port_arena6,
                 &mut self.reserved6_ports,
@@ -1127,55 +1130,42 @@ impl SessionManager {
         let mut p4 = std::mem::take(&mut scanner.ports4);
         let mut p6 = std::mem::take(&mut scanner.ports6);
         let has4 = active4
-            && self.pool_enable_v4
+            && self.bitmaps4.enabled()
             && scanner.scan_local_udp_ports_into(AF_INET, "/proc/net/udp", &mut p4);
         let has6 = active6
-            && self.pool_enable_v6
+            && self.bitmaps6.enabled()
             && scanner.scan_local_udp_ports_into(AF_INET6, "/proc/net/udp6", &mut p6);
         self.apply_reserved_ports(has4.then_some(p4.as_slice()), has6.then_some(p6.as_slice()));
         scanner.ports4 = p4;
         scanner.ports6 = p6;
     }
-    pub fn init_family4_pool(&mut self) {
-        if !self.pool_enable_v4 || self.min_port == 0 {
+    fn init_pool<T: aya::Pod>(
+        arena: &ArenaArray<T>,
+        bitmaps: &mut FamilyBitmaps,
+        min: u16,
+        max: u16,
+    ) {
+        let FamilyBitmaps::Active { even, odd } = bitmaps else {
+            return;
+        };
+        if min == 0 {
             return;
         }
-        if let (Some(e), Some(o)) = (self.bitmap_even4.as_mut(), self.bitmap_odd4.as_mut()) {
-            for i in 0..flowcone_common::PORT_BITMAP_SLOTS {
-                e.store(i, !0, Ordering::SeqCst);
-                o.store(i, !0, Ordering::SeqCst);
-            }
-            Self::reconcile(&self.port_arena4, e, o, self.min_port, self.max_port);
+        for i in 0..flowcone_common::PORT_BITMAP_SLOTS {
+            even.store(i, !0, Ordering::SeqCst);
+            odd.store(i, !0, Ordering::SeqCst);
         }
+        Self::reconcile(arena, even, odd, min, max);
     }
-    fn rebuild_family4(&mut self) {
-        if !self.pool_enable_v4 {
-            return;
-        }
-        if let (Some(e), Some(o)) = (self.bitmap_even4.as_mut(), self.bitmap_odd4.as_mut())
-            && Self::reconcile(&self.port_arena4, e, o, self.min_port, self.max_port)
+
+    pub(crate) fn rebuild_pools(&mut self) {
+        if let FamilyBitmaps::Active { even, odd } = &mut self.bitmaps4
+            && Self::reconcile(&self.port_arena4, even, odd, self.min_port, self.max_port)
         {
             self.wake_allocator(0);
         }
-    }
-    pub fn init_family6_pool(&mut self) {
-        if !self.pool_enable_v6 || self.min_port == 0 {
-            return;
-        }
-        if let (Some(e), Some(o)) = (self.bitmap_even6.as_mut(), self.bitmap_odd6.as_mut()) {
-            for i in 0..flowcone_common::PORT_BITMAP_SLOTS {
-                e.store(i, !0, Ordering::SeqCst);
-                o.store(i, !0, Ordering::SeqCst);
-            }
-            Self::reconcile(&self.port_arena6, e, o, self.min_port, self.max_port);
-        }
-    }
-    fn rebuild_family6(&mut self) {
-        if !self.pool_enable_v6 {
-            return;
-        }
-        if let (Some(e), Some(o)) = (self.bitmap_even6.as_mut(), self.bitmap_odd6.as_mut())
-            && Self::reconcile(&self.port_arena6, e, o, self.min_port, self.max_port)
+        if let FamilyBitmaps::Active { even, odd } = &mut self.bitmaps6
+            && Self::reconcile(&self.port_arena6, even, odd, self.min_port, self.max_port)
         {
             self.wake_allocator(1);
         }
@@ -1183,14 +1173,8 @@ impl SessionManager {
     fn reconcile_port_bitmaps(&mut self) {
         if self.port_flags.get(&0, 0).unwrap_or(0) != 0 {
             let _ = self.port_flags.set(0, &0, 0);
-            self.rebuild_family4();
-            self.rebuild_family6();
+            self.rebuild_pools();
         }
-    }
-    #[cfg(test)]
-    pub(crate) fn reconcile_for_test(&mut self) {
-        self.rebuild_family4();
-        self.rebuild_family6();
     }
     fn snapshot(
         &mut self,
@@ -1237,16 +1221,16 @@ impl SessionManager {
                     a.binding.port,
                 )
             }
-            14 | 24 => {
-                let a = if family == 14 {
+            GC_FAMILY_FRAG_IN4 | GC_FAMILY_FRAG_OUT4 => {
+                let a = if family == GC_FAMILY_FRAG_IN4 {
                     self.frag_arena_in4.get(index)
                 } else {
                     self.frag_arena_out4.get(index)
                 }?;
                 (a.header, a.lease as u32, (a.lease >> 32) as u32, [0; 16], 0)
             }
-            16 | 26 => {
-                let a = if family == 16 {
+            GC_FAMILY_FRAG_IN6 | GC_FAMILY_FRAG_OUT6 => {
+                let a = if family == GC_FAMILY_FRAG_IN6 {
                     self.frag_arena_in6.get(index)
                 } else {
                     self.frag_arena_out6.get(index)
@@ -1279,10 +1263,10 @@ impl SessionManager {
         let families = [
             (4, self.port_arena4.len()),
             (6, self.port_arena6.len()),
-            (14, self.frag_arena_in4.len()),
-            (24, self.frag_arena_out4.len()),
-            (16, self.frag_arena_in6.len()),
-            (26, self.frag_arena_out6.len()),
+            (GC_FAMILY_FRAG_IN4, self.frag_arena_in4.len()),
+            (GC_FAMILY_FRAG_OUT4, self.frag_arena_out4.len()),
+            (GC_FAMILY_FRAG_IN6, self.frag_arena_in6.len()),
+            (GC_FAMILY_FRAG_OUT6, self.frag_arena_out6.len()),
         ];
         let total: usize = families.iter().map(|(_, n)| *n as usize).sum();
         for _ in 0..GC_MAX_OPERATIONS_PER_TICK {
@@ -1360,76 +1344,64 @@ impl SessionManager {
     pub fn event_fds(&self) -> (BorrowedFd<'_>, BorrowedFd<'_>) {
         (self.events4.as_fd(), self.events6.as_fd())
     }
-    pub fn drain_events(&mut self, now: u32, timeout: u32) -> usize {
+    fn drain_family<E: aya::Pod, K>(
+        events: &mut RingBuf<MapData>,
+        enabled: bool,
+        heap: &mut BinaryHeap<Expiry<K>>,
+        now: u32,
+        timeout: u32,
+        unpack: impl Fn(E) -> (K, u16, u16),
+    ) -> (usize, bool) {
         let mut drained = 0;
+        let mut lost = false;
         for _ in 0..GC_QUEUE_DRAIN_MAX {
-            let Some(item) = self.events4.next() else {
-                break;
-            };
+            let Some(item) = events.next() else { break };
             drained += 1;
-            if item.len() < std::mem::size_of::<SessionEvent4>() {
-                self.lost_notifications = true;
+            if item.len() < std::mem::size_of::<E>() {
+                lost = true;
                 continue;
             }
-            let ev = unsafe { std::ptr::read_unaligned(item.as_ptr().cast::<SessionEvent4>()) };
-            if !self.pool_enable_v4 {
+            if !enabled {
                 continue;
             }
-            if ev.port == 0 {
-                self.lost_notifications = true;
+            // SAFETY: Pod permits any bit pattern; the ring may be unaligned.
+            let event = unsafe { std::ptr::read_unaligned(item.as_ptr().cast::<E>()) };
+            let (key, port, flags) = unpack(event);
+            if port == 0 {
+                lost = true;
                 continue;
             }
-            let d = if ev.flags & SESSION_EVENT_RETIRED != 0 {
+            let deadline = if flags & SESSION_EVENT_RETIRED != 0 {
                 now.saturating_sub(1)
+            } else if flags & flowcone_common::BINDING_FLAG_SHORT_LIVED != 0 {
+                now.saturating_add(DEFAULT_SHORT_LIVED_TIMEOUT_SEC)
             } else {
-                now.saturating_add(if ev.is_short_lived() {
-                    flowcone_common::DEFAULT_SHORT_LIVED_TIMEOUT_SEC
-                } else {
-                    timeout
-                })
+                now.saturating_add(timeout)
             };
-            schedule_family(
-                &mut self.heap4,
-                &mut self.lost_notifications,
-                d,
-                ev.key,
-                ev.port,
-            );
+            schedule_family(heap, &mut lost, deadline, key, port);
         }
-        for _ in 0..GC_QUEUE_DRAIN_MAX {
-            let Some(item) = self.events6.next() else {
-                break;
-            };
-            drained += 1;
-            if item.len() < std::mem::size_of::<SessionEvent6>() {
-                self.lost_notifications = true;
-                continue;
-            }
-            let ev = unsafe { std::ptr::read_unaligned(item.as_ptr().cast::<SessionEvent6>()) };
-            if !self.pool_enable_v6 {
-                continue;
-            }
-            if ev.port == 0 {
-                self.lost_notifications = true;
-                continue;
-            }
-            let d = if ev.flags & SESSION_EVENT_RETIRED != 0 {
-                now.saturating_sub(1)
-            } else {
-                now.saturating_add(if ev.is_short_lived() {
-                    flowcone_common::DEFAULT_SHORT_LIVED_TIMEOUT_SEC
-                } else {
-                    timeout
-                })
-            };
-            schedule_family(
-                &mut self.heap6,
-                &mut self.lost_notifications,
-                d,
-                ev.key,
-                ev.port,
-            );
-        }
+        (drained, lost)
+    }
+
+    pub fn drain_events(&mut self, now: u32, timeout: u32) -> usize {
+        let (v4, lost4) = Self::drain_family(
+            &mut self.events4,
+            self.bitmaps4.enabled(),
+            &mut self.heap4,
+            now,
+            timeout,
+            |e: SessionEvent4| (e.key, e.port, e.flags),
+        );
+        let (v6, lost6) = Self::drain_family(
+            &mut self.events6,
+            self.bitmaps6.enabled(),
+            &mut self.heap6,
+            now,
+            timeout,
+            |e: SessionEvent6| (e.key, e.port, e.flags),
+        );
+        self.lost_notifications |= lost4 || lost6;
+        let drained = v4 + v6;
         if drained != 0 && self.gc_flags.get(&0, 0).unwrap_or(1) != 0 {
             self.lost_notifications = true;
         }
@@ -1774,12 +1746,22 @@ impl SessionManager {
             if flush_v4 {
                 self.heap4.clear();
                 while self.events4.next().is_some() {}
-                self.init_family4_pool();
+                Self::init_pool(
+                    &self.port_arena4,
+                    &mut self.bitmaps4,
+                    self.min_port,
+                    self.max_port,
+                );
             }
             if flush_v6 {
                 self.heap6.clear();
                 while self.events6.next().is_some() {}
-                self.init_family6_pool();
+                Self::init_pool(
+                    &self.port_arena6,
+                    &mut self.bitmaps6,
+                    self.min_port,
+                    self.max_port,
+                );
             }
         }
         if !self.set_config(cfg) {
@@ -1792,10 +1774,10 @@ impl SessionManager {
         let header = match family {
             4 => self.port_arena4.load_header(index),
             6 => self.port_arena6.load_header(index),
-            14 => self.frag_arena_in4.load_header(index),
-            24 => self.frag_arena_out4.load_header(index),
-            16 => self.frag_arena_in6.load_header(index),
-            26 => self.frag_arena_out6.load_header(index),
+            GC_FAMILY_FRAG_IN4 => self.frag_arena_in4.load_header(index),
+            GC_FAMILY_FRAG_OUT4 => self.frag_arena_out4.load_header(index),
+            GC_FAMILY_FRAG_IN6 => self.frag_arena_in6.load_header(index),
+            GC_FAMILY_FRAG_OUT6 => self.frag_arena_out6.load_header(index),
             _ => return false,
         };
         arena_phase(header) == ARENA_FREE
@@ -1804,10 +1786,10 @@ impl SessionManager {
         match family {
             4 => self.port_arena4.len(),
             6 => self.port_arena6.len(),
-            14 => self.frag_arena_in4.len(),
-            24 => self.frag_arena_out4.len(),
-            16 => self.frag_arena_in6.len(),
-            26 => self.frag_arena_out6.len(),
+            GC_FAMILY_FRAG_IN4 => self.frag_arena_in4.len(),
+            GC_FAMILY_FRAG_OUT4 => self.frag_arena_out4.len(),
+            GC_FAMILY_FRAG_IN6 => self.frag_arena_in6.len(),
+            GC_FAMILY_FRAG_OUT6 => self.frag_arena_out6.len(),
             _ => 0,
         }
     }
