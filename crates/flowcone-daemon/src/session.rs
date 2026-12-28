@@ -309,13 +309,6 @@ impl LocalUdpScanner {
         }
     }
 
-    #[cfg(test)]
-    pub fn scan_netlink_udp_ports(&mut self, family: u8) -> Option<Vec<u16>> {
-        let mut ports = Vec::new();
-        self.scan_netlink_udp_ports_into(family, &mut ports)
-            .then_some(ports)
-    }
-
     /// Collect local UDP ports via INET_DIAG, falling back to procfs.
     pub fn scan_local_udp_ports_into(
         &mut self,
@@ -2412,7 +2405,7 @@ mod bitmap_protocol_tests {
 
 #[cfg(test)]
 mod port_parser_tests {
-    use super::{LocalUdpScanner, parse_proc_udp_ports, reserved_delta};
+    use super::{AF_INET, AF_INET6, LocalUdpScanner, parse_proc_udp_ports, reserved_delta};
 
     #[test]
     fn test_reserved_delta_tracks_started_and_stopped_services() {
@@ -2432,41 +2425,42 @@ mod port_parser_tests {
         assert!(ports.contains(&0xC000));
     }
 
+    fn check_live_udp_ports(fallback: bool) {
+        use std::net::UdpSocket;
+
+        let mut scanner = LocalUdpScanner::new();
+        let mut ports = Vec::new();
+        for (family, bind, peer, path) in [
+            (AF_INET, "127.0.0.1:0", "127.0.0.1:53", "/proc/net/udp"),
+            (AF_INET6, "[::1]:0", "[::1]:53", "/proc/net/udp6"),
+        ] {
+            let bound = UdpSocket::bind(bind).unwrap();
+            let connected = UdpSocket::bind(bind).unwrap();
+            connected.connect(peer).unwrap();
+            if fallback {
+                scanner.mark_disabled(family);
+                assert!(scanner.scan_local_udp_ports_into(family, path, &mut ports));
+            } else {
+                assert!(scanner.scan_netlink_udp_ports_into(family, &mut ports));
+            }
+            for socket in [bound, connected] {
+                let port = socket.local_addr().unwrap().port();
+                assert!(
+                    ports.contains(&port),
+                    "family={family} fallback={fallback} missing port {port}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_scan_local_udp_ports_procfs_fallback() {
-        let temp_dir = std::env::temp_dir();
-        let temp_file = temp_dir.join("test_proc_net_udp");
-        let content = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n 0: 00000000:1450 00000000:0000 07 00000000:00000000 00:00000000 00000000  0 0 1 1\n";
-        let _ = std::fs::write(&temp_file, content);
-        let text = std::fs::read_to_string(&temp_file).unwrap();
-        let ports = parse_proc_udp_ports(&text);
-        assert_eq!(ports, vec![0x1450]);
-        let _ = std::fs::remove_file(&temp_file);
+        check_live_udp_ports(true);
     }
 
     #[test]
     fn test_scan_netlink_udp_ports_live() {
-        use std::net::UdpSocket;
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind test socket");
-        let port = socket.local_addr().expect("local addr").port();
-
-        let connected_socket = UdpSocket::bind("127.0.0.1:0").expect("bind connected socket");
-        connected_socket
-            .connect("127.0.0.1:53")
-            .expect("connect socket");
-        let conn_port = connected_socket.local_addr().expect("local addr").port();
-
-        let mut scanner = LocalUdpScanner::new();
-        if let Some(ports) = scanner.scan_netlink_udp_ports(2) {
-            assert!(
-                ports.contains(&port),
-                "netlink should contain bound port {port}, got {ports:?}"
-            );
-            assert!(
-                ports.contains(&conn_port),
-                "netlink should contain connected port {conn_port}, got {ports:?}"
-            );
-        }
+        check_live_udp_ports(false);
     }
 
     #[test]
@@ -2474,11 +2468,11 @@ mod port_parser_tests {
     fn udp_scanner_cost_benchmark() {
         use std::net::UdpSocket;
         use std::time::Instant;
-        for family in [2, 10] {
+        for family in [AF_INET, AF_INET6] {
             for count in [0, 64, 1024, 4096] {
                 let sockets: Vec<_> = (0..count)
                     .map(|_| {
-                        UdpSocket::bind(if family == 2 {
+                        UdpSocket::bind(if family == AF_INET {
                             "127.0.0.1:0"
                         } else {
                             "[::1]:0"
@@ -2491,15 +2485,19 @@ mod port_parser_tests {
                     .map(|s| s.local_addr().unwrap().port())
                     .collect();
                 expected.sort_unstable();
-                let path = if family == 2 {
+                let path = if family == AF_INET {
                     "/proc/net/udp"
                 } else {
                     "/proc/net/udp6"
                 };
                 for fallback in [false, true] {
                     let mut scanner = LocalUdpScanner::new();
-                    scanner.disabled_v4 = fallback;
-                    scanner.disabled_v6 = fallback;
+                    if fallback {
+                        scanner.mark_disabled(family);
+                    }
+                    // An empty path makes a failed INET_DIAG scan fail the
+                    // benchmark instead of timing procfs under the wrong label.
+                    let path = if fallback { path } else { "" };
                     let mut out = Vec::new();
                     let mut samples = Vec::new();
                     for _ in 0..17 {
@@ -2512,7 +2510,8 @@ mod port_parser_tests {
                     samples.sort_unstable();
                     eprintln!(
                         "UDP_SCAN family={family} sockets={count} fallback={fallback} median_ns={} p90_ns={}",
-                        samples[8], samples[14]
+                        samples[7].midpoint(samples[8]),
+                        samples[14]
                     );
                 }
                 drop(sockets);
