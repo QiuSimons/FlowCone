@@ -2385,6 +2385,10 @@ mod bitmap_protocol_tests {
 }
 
 #[cfg(test)]
+#[path = "udp_dump_tests.rs"]
+mod dump_tests;
+
+#[cfg(test)]
 mod port_parser_tests {
     use super::{AF_INET, AF_INET6, LocalUdpScanner, parse_proc_udp_ports, reserved_delta};
 
