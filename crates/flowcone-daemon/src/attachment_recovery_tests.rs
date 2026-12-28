@@ -50,6 +50,12 @@ fn complete_old_pair_survives_tail_rotation_failure_and_retries() {
     assert!(!state.attachments.needs_retry());
     assert!(state.liveness_active());
     assert!(deadline.is_none());
+
+    // A periodic check must not cancel a pending firewall retry.
+    let pending = Instant::now() + RETRY_INTERVAL;
+    deadline = Some(pending);
+    assert!(!state.record_attachment_result(Ok(()), &mut deadline, || {}, || {}));
+    assert_eq!(deadline, Some(pending));
 }
 
 #[test]
