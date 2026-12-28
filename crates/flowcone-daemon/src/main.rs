@@ -5,6 +5,8 @@ compile_error!(
 
 #[cfg(test)]
 mod attachment_recovery_tests;
+#[cfg(test)]
+mod bench_stats;
 mod btf;
 mod config;
 mod data_plane;
@@ -1561,12 +1563,10 @@ mod tests {
                 )
             );
             samples.remove(0);
-            samples.sort_unstable();
+            let (median, p90) = crate::bench_stats::median_p90(&mut samples);
             eprintln!(
-                "RECOVERY_SCAN occupied_per_map={occupied} records={} median_ns={} p90_ns={}",
+                "RECOVERY_SCAN occupied_per_map={occupied} records={} median_ns={median} p90_ns={p90}",
                 occupied * 4,
-                samples[8],
-                samples[14]
             );
         }
         Ok(())
@@ -1602,11 +1602,8 @@ mod tests {
                 samples.push(start.elapsed().as_nanos());
             }
             samples.remove(0);
-            samples.sort_unstable();
-            eprintln!(
-                "PORT_RECONCILE occupied_step={step} median_ns={} p90_ns={}",
-                samples[16], samples[28]
-            );
+            let (median, p90) = crate::bench_stats::median_p90(&mut samples);
+            eprintln!("PORT_RECONCILE occupied_step={step} median_ns={median} p90_ns={p90}",);
         }
         Ok(())
     }

@@ -714,11 +714,10 @@ mod gc_work_tests {
                     }
                 }
             }
-            indexed.sort_unstable();
-            linear.sort_unstable();
+            let (linear, _) = crate::bench_stats::median_p90(&mut linear);
+            let (indexed, _) = crate::bench_stats::median_p90(&mut indexed);
             eprintln!(
-                "GC_DEDUP_BENCH unique={count} duplicate={duplicates} linear_ns={} indexed_ns={}",
-                linear[16], indexed[16]
+                "GC_DEDUP_BENCH unique={count} duplicate={duplicates} linear_ns={linear} indexed_ns={indexed}"
             );
         }
     }
@@ -2507,11 +2506,9 @@ mod port_parser_tests {
                         assert_eq!(out, expected);
                     }
                     samples.remove(0);
-                    samples.sort_unstable();
+                    let (median, p90) = crate::bench_stats::median_p90(&mut samples);
                     eprintln!(
-                        "UDP_SCAN family={family} sockets={count} fallback={fallback} median_ns={} p90_ns={}",
-                        samples[7].midpoint(samples[8]),
-                        samples[14]
+                        "UDP_SCAN family={family} sockets={count} fallback={fallback} median_ns={median} p90_ns={p90}",
                     );
                 }
                 drop(sockets);

@@ -178,6 +178,9 @@ fn dump_parser_accepts_legacy_done_zero_status_extack_and_ack_before_done() {
     assert_eq!(messages, 1);
 }
 
+#[path = "../src/bench_stats.rs"]
+mod bench_stats;
+
 #[allow(dead_code)]
 #[path = "../src/gc.rs"]
 mod gc;
