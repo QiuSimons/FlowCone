@@ -36,6 +36,8 @@ with tempfile.TemporaryDirectory(prefix="flowcone-openwrt-") as temporary:
     for name, source in [
         ("flowcone", "openwrt/flowcone/files/flowcone.init"),
         ("nat6", "openwrt/nat6/files/nat6.init"),
+        ("hotplug", "openwrt/nat6/files/nat6.hotplug"),
+        ("lib/functions/nat6-device", "openwrt/nat6/files/nat6-device.sh"),
         ("sync", "openwrt/nat6/files/nat6-flowcone.init"),
     ]:
         text = (ROOT / source).read_text()
@@ -117,6 +119,19 @@ with tempfile.TemporaryDirectory(prefix="flowcone-openwrt-") as temporary:
     run('HAS_ADDR=1; interface; test "$device" = wan-dev; test "$gateway" = fe80::42', setup=discovery)
     run('HAS_ADDR=1; WAN6=; interface; test "$device" = wan-dev; test "$gateway" = fe80::42', setup=discovery)
     run('HAS_ADDR=1; WAN6=; GATEWAY=fe80::7; interface; test "$gateway" = fe80::7', setup=discovery)
+    hotplug = NL.join([
+        'uci() { case "$2" in',
+        '    show) echo network.backup.proto=dhcpv6;;',
+        '    get) case "$3" in firewall.*) echo "${NAT6-1}";; network.backup.device) echo @wan;; network.wan.proto) echo pppoe;; esac;;',
+        'esac; }',
+        'ip() { [ "$5" = "${READY-wan-dev}" ] && echo inet6; }',
+        'ACTION=ifup; INTERFACE=wan6',
+    ])
+    for config, reload in [("", True), ("INTERFACE=backup", True), ("INTERFACE=other", False),
+                           ("ACTION=ifdown", False), ("NAT6=0", False), ("READY=missing", False),
+                           ("INTERFACE=backup; DEVICE=; READY=pppoe-wan", True)]:
+        run(config + NL + '( . "$BASE/hotplug.sh" ) || [ "$?" = 1 ]',
+            ["service:reload"] if reload else [], [] if reload else ["service:reload"], hotplug)
     nat_setup = NL.join([
         '. "$BASE/nat6.sh"',
         'interface() { device=${TEST_DEVICE-wan-dev}; gateway=; }',

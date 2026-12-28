@@ -6,58 +6,16 @@ START=90
 NAT6_ROUTE_FILE=/var/run/nat6.route
 
 interface() {
-	local old_ifs dhcpv6_interface interface_name alias_interface ipaddr wan6_iface
-	device=""
+	local interface_name default_dev
 	gateway=""
-
 	# shellcheck disable=SC1091
-	. /lib/functions/network.sh 2>/dev/null || true
-
-	if command -v network_find_wan6 >/dev/null 2>&1 && network_find_wan6 wan6_iface; then
-		local wan6_dev=""
-		command -v network_get_device >/dev/null 2>&1 && network_get_device wan6_dev "$wan6_iface" 2>/dev/null
-		if [ -n "$wan6_dev" ] && ip -6 addr show dev "$wan6_dev" scope global 2>/dev/null | grep -q "inet6"; then
-			device="$wan6_dev"
-			gateway=$(uci -q get "network.${wan6_iface}.ip6gw" || true)
-		fi
+	. /lib/functions/nat6-device.sh
+	if nat6_find_device; then
+		gateway=$(uci -q get "network.${interface_name}.ip6gw" || true)
 	fi
 
-	if [ -z "$device" ]; then
-		old_ifs="$IFS"
-		IFS='
-'
-		dhcpv6_interface=$(uci -q show network | grep -E "dhcpv6|ip6addr" | sed -n 's/^network\.\([^.]*\)\..*/\1/p' | sort -u)
-		for interface_name in $dhcpv6_interface; do
-			[ "$interface_name" = "lan" ] || [ "$interface_name" = "loopback" ] && continue
-			device=""
-			command -v network_get_device >/dev/null 2>&1 && network_get_device device "$interface_name" 2>/dev/null
-			[ -z "$device" ] && device=$(uci -q get "network.${interface_name}.device")
-			[ -z "$device" ] && device=$(uci -q get "network.${interface_name}.ifname")
-			case "$device" in
-				@*)
-					alias_interface="${device#@}"
-					device=""
-					command -v network_get_device >/dev/null 2>&1 && network_get_device device "$alias_interface" 2>/dev/null
-					[ -z "$device" ] && [ "$(uci -q get "network.${alias_interface}.proto")" = "pppoe" ] && device="pppoe-${alias_interface}"
-					[ -z "$device" ] && device=$(uci -q get "network.${alias_interface}.device")
-					if [ -z "$device" ]; then
-						ipaddr=$(uci -q get "network.${alias_interface}.ipaddr")
-						[ -n "$ipaddr" ] && device=$(ip -4 -o addr show 2>/dev/null | awk -v ip="$ipaddr" 'index($4, ip "/") == 1 { print $2; exit }')
-					fi
-					;;
-			esac
-			if [ -n "$device" ] && ip -6 addr show dev "$device" scope global 2>/dev/null | grep -q "inet6"; then
-				gateway=$(uci -q get "network.${interface_name}.ip6gw" || true)
-				break
-			fi
-			device=""
-		done
-		IFS="$old_ifs"
-	fi
-
-	local default_dev
 	default_dev=$(ip -6 route show default 2>/dev/null | awk '/^default/{for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
-	if [ -n "$default_dev" ] && ip -6 addr show dev "$default_dev" scope global 2>/dev/null | grep -q "inet6"; then
+	if nat6_has_address "$default_dev"; then
 		device="$default_dev"
 		gateway=""
 	fi

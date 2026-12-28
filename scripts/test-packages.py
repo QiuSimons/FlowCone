@@ -78,6 +78,7 @@ with tempfile.TemporaryDirectory(prefix="flowcone-package-") as temporary:
                 assert (dest / "etc/init.d" / name).stat().st_mode & 0o111 == 0o111
                 json.loads((dest / "usr/share/ucitrack" / (name + ".json")).read_text())
             assert (dest / "etc/hotplug.d/iface/90-nat6").is_file()
+            assert (dest / "lib/functions/nat6-device.sh").read_bytes() == (source / "files/nat6-device.sh").read_bytes()
     luci = ROOT / "openwrt/luci-app-flowcone"
     assert "# call BuildPackage - OpenWrt buildroot signature" in (luci / "Makefile").read_text()
     for path in (luci / "root").rglob("*.json"):
