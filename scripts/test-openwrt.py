@@ -90,6 +90,13 @@ with tempfile.TemporaryDirectory(prefix="flowcone-openwrt-") as temporary:
     run('start_service; : > "$TRACE"; reload_service', ["HUP"], ["restart"])
     run('start_service; : > "$TRACE"; export CFG_enable_v6=1; reload_service', ["restart"], ["HUP"])
     run('start_service; : > "$TRACE"; HUP_RC=1; reload_service', ["HUP", "restart"])
+    for name, value in {"min_port": 2048, "max_port": 4096, "timeout": 600, "interval": 10,
+                        "manage_nft": 0, "bypass_mark": "0x1/0x1", "mark": "0x2"}.items():
+        run(f'export CFG_advanced=1; start_service; : > "$TRACE"; export CFG_{name}={value}; reload_service',
+            ["restart"], ["HUP"])
+    run('start_service; : > "$TRACE"; export CFG_timeout=240; reload_service', ["HUP"], ["restart"])
+    run('start_service; : > "$TRACE"; export CFG_interface=pppoe-wan; reload_service', ["restart"], ["HUP"])
+    run('start_service; : > "$TRACE"; rm -f "$STATE_ARGS_FILE"; reload_service', ["restart"], ["HUP"])
     run("export CFG_enable_v4=0 CFG_enable_v6=0; reload_service", ["stop"])
     run("service_triggers", ["raw:interface.*", "config:config.change flowcone"], ["iface:"])
     run("export CFG_interface=wan CFG_enable_v6=1; service_triggers", ["iface:wan", "iface:wan6"], ["raw:"])
