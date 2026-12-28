@@ -102,25 +102,25 @@ with tempfile.TemporaryDirectory(prefix="flowcone-package-") as temporary:
             return {p.name: p.read_bytes() for p in (cwd / "dist").iterdir()}
 
     shared = {"luci-app-flowcone-26.001~abc-r1.apk": b"luci", "nat6-1.0.0-r6.apk": b"nat6"}
-    binary = {"flowcone-0.2.10-r1.apk": b"daemon"}
+    binary = {"flowcone-0.2.11-r1.apk": b"daemon"}
     complete = {**shared, **binary, "luci-i18n-flowcone-zh-cn-26.001~abc.apk": b"zh",
                 "other-flowcone-1.apk": b"other", "nat6helper-1.apk": b"other"}
     assert stage("x86_64", complete) == {
-        "flowcone-0.2.10-r1-x86_64-openwrt-25.12.0.apk": b"daemon",
+        "flowcone-0.2.11-r1-x86_64-openwrt-25.12.0.apk": b"daemon",
         "luci-app-flowcone-26.001.abc-r1-openwrt-25.12.0.apk": b"luci",
         "luci-i18n-flowcone-zh-cn-26.001.abc-openwrt-25.12.0.apk": b"zh",
         "nat6-1.0.0-r6-openwrt-25.12.0.apk": b"nat6",
     }
     assert stage("aarch64_generic", complete) == {
-        "flowcone-0.2.10-r1-aarch64_generic-openwrt-25.12.0.apk": b"daemon",
+        "flowcone-0.2.11-r1-aarch64_generic-openwrt-25.12.0.apk": b"daemon",
     }
-    assert stage("aarch64_generic", {"flowcone_0.2.10-r1_aarch64_generic.ipk": b"arm"}) == {
-        "flowcone_0.2.10-r1_aarch64_generic-openwrt-25.12.0.ipk": b"arm",
+    assert stage("aarch64_generic", {"flowcone_0.2.11-r1_aarch64_generic.ipk": b"arm"}) == {
+        "flowcone_0.2.11-r1_aarch64_generic-openwrt-25.12.0.ipk": b"arm",
     }
-    ipks = {"flowcone_0.2.10-r1_x86_64.ipk": b"x86", "nat6_1.0.0-r6_all.ipk": b"nat",
+    ipks = {"flowcone_0.2.11-r1_x86_64.ipk": b"x86", "nat6_1.0.0-r6_all.ipk": b"nat",
             "luci-app-flowcone_git-24.001~abc_all.ipk": b"ui"}
     assert stage("x86_64", ipks) == {
-        "flowcone_0.2.10-r1_x86_64-openwrt-25.12.0.ipk": b"x86",
+        "flowcone_0.2.11-r1_x86_64-openwrt-25.12.0.ipk": b"x86",
         "nat6_1.0.0-r6_all-openwrt-25.12.0.ipk": b"nat",
         "luci-app-flowcone_git-24.001.abc_all-openwrt-25.12.0.ipk": b"ui",
     }
