@@ -58,6 +58,10 @@ async function main() {
     check("min_port", ["0", "-1", "65536", "1.5", "x", ""], false);
     check("max_port", ["1", "65535"], true);
     check("max_port", ["0", "65536", "NaN"], false);
+    for (const field of ["min_port", "max_port", "timeout", "interval"]) {
+        check(field, ["00120", "120"], true);
+        check(field, ["120.5", "120.0", "1e3", "0x80", " 120", "120 "], false);
+    }
     options.get("max_port").value = "100";
     check("min_port", ["101"], false);
     options.get("min_port").value = "100";
