@@ -1517,17 +1517,26 @@ impl NetworkControl {
             firewall_mgr.resume_liveness();
         }
         if applied.liveness {
-            if !firewall_mgr.refresh_liveness(
-                active_v4,
-                effective_v6 != 0,
-                is_v6_masq,
-                config.verbose,
-            ) {
-                schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
-            }
-            self.last_liveness_refresh = Instant::now();
+            self.renew_liveness(config, firewall_mgr);
         }
     }
+
+    fn renew_liveness(&mut self, config: &config::Config, firewall_mgr: &mut FirewallManager) {
+        let applied = &self.applied;
+        if !firewall_mgr.refresh_liveness(
+            applied.v4_enabled,
+            applied.effective_v6 != 0,
+            applied.effective_v6 == 2,
+            config.verbose,
+        ) {
+            if config.verbose {
+                eprintln!("flowcone: liveness refresh failed; scheduling resync");
+            }
+            schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
+        }
+        self.last_liveness_refresh = Instant::now();
+    }
+
     fn refresh(
         &mut self,
         config: &config::Config,
@@ -1542,18 +1551,7 @@ impl NetworkControl {
                     && self.last_liveness_refresh.elapsed() + PERIODIC_COALESCE_SLACK
                         >= LIVENESS_REFRESH_INTERVAL))
         {
-            if !firewall_mgr.refresh_liveness(
-                applied.v4_enabled,
-                applied.effective_v6 != 0,
-                applied.effective_v6 == 2,
-                config.verbose,
-            ) {
-                if config.verbose {
-                    eprintln!("flowcone: liveness refresh failed; scheduling resync");
-                }
-                schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
-            }
-            self.last_liveness_refresh = Instant::now();
+            self.renew_liveness(config, firewall_mgr);
         }
     }
 }
