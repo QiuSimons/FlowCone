@@ -127,6 +127,25 @@ fn missing_direction_with_failed_repairs_stops_bypass_until_pair_recovers() {
 }
 
 #[test]
+fn retry_can_advance_but_not_postpone_a_due_probe() {
+    let mut deadline = Some(Instant::now() + RETRY_INTERVAL);
+    schedule_retry(&mut deadline, Duration::ZERO);
+    let due = deadline.unwrap();
+    assert!(due <= Instant::now());
+    schedule_retry(&mut deadline, RETRY_INTERVAL);
+    assert_eq!(deadline, Some(due));
+}
+
+#[test]
+fn failed_repair_cannot_delay_a_pending_flush() {
+    let mut state = running(true, 1);
+    let flush = Instant::now() + Duration::from_millis(5);
+    let mut deadline = Some(flush);
+    state.record_attachment_result(repair_failed(true), &mut deadline, || {}, || {});
+    assert_eq!(deadline, Some(flush));
+}
+
+#[test]
 fn confirmed_complete_pair_can_recover_service_while_tail_retry_remains_pending() {
     let mut state = running(true, 1);
     let mut deadline = None;

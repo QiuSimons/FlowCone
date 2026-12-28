@@ -497,6 +497,12 @@ fn link_type_text(ifname: &str) -> String {
         .map_or_else(|| "unreadable".to_string(), |kind| kind.to_string())
 }
 
+// All recovery paths wake the same probe. Never postpone an earlier request.
+fn schedule_retry(deadline: &mut Option<Instant>, delay: Duration) {
+    let next = Instant::now() + delay;
+    *deadline = Some(deadline.map_or(next, |pending| pending.min(next)));
+}
+
 /// Applied configuration and interface state.
 struct AppliedState {
     l2_len: u32,
@@ -550,7 +556,7 @@ impl AppliedState {
             Ok(()) => self.attachments = AttachmentHealth::Ready,
             Err(e) => {
                 eprintln!("flowcone: attachment repair failed: {e}; will retry");
-                *retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                schedule_retry(retry_deadline, RETRY_INTERVAL);
                 if e.pair_healthy {
                     self.attachments = AttachmentHealth::TailRetry;
                 } else {
@@ -1218,7 +1224,7 @@ impl NetworkControl {
                 firewall_mgr,
                 session_mgr,
             ) {
-                self.retry_deadline = Some(Instant::now());
+                schedule_retry(&mut self.retry_deadline, Duration::ZERO);
             }
         }
     }
@@ -1266,7 +1272,7 @@ impl NetworkControl {
                     }
                 }
                 Err(e) => {
-                    self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                    schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
                     if config.verbose {
                         eprintln!(
                             "flowcone: warning: transient netlink address query error: {:?}",
@@ -1303,7 +1309,7 @@ impl NetworkControl {
                     }
                 }
                 Err(e) => {
-                    self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                    schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
                     if config.verbose {
                         eprintln!(
                             "flowcone: warning: transient netlink address query error: {:?}",
@@ -1346,7 +1352,7 @@ impl NetworkControl {
                         eprintln!(
                             "flowcone: cannot enumerate nft rules, deferring data-plane update"
                         );
-                        self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                        schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
                         return;
                     }
                     Err(e) => {
@@ -1357,7 +1363,7 @@ impl NetworkControl {
                             );
                             self.offload_warned = true;
                         }
-                        self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                        schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
                         false
                     }
                 },
@@ -1408,7 +1414,7 @@ impl NetworkControl {
             && !firewall_mgr.sync_rules(&fw_cfg)
         {
             eprintln!("flowcone: could not stage new firewall rules; keeping old data plane");
-            self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+            schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
             return;
         }
 
@@ -1468,12 +1474,12 @@ impl NetworkControl {
                     is_v6_masq,
                     shrink_staged: rules_staged,
                 });
-                self.retry_deadline = Some(Instant::now() + Duration::from_millis(5));
+                schedule_retry(&mut self.retry_deadline, Duration::from_millis(5));
                 return;
             }
             ApplyStatus::Failed => {
                 eprintln!("flowcone: could not publish data-plane config");
-                self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
                 return;
             }
         }
@@ -1481,7 +1487,7 @@ impl NetworkControl {
         let synced = !config.manage_nft || rules_staged || firewall_mgr.sync_rules(&fw_cfg);
         if !synced {
             eprintln!("flowcone: firewall sync failed; rolling back un-synced families");
-            self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+            schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
             let mut rollback = g_cfg;
             rollback.enabled_v4 = u32::from(applied.v4_enabled && !had_v4_flush);
             rollback.enabled_v6 = if had_v6_flush {
@@ -1517,7 +1523,7 @@ impl NetworkControl {
                 is_v6_masq,
                 config.verbose,
             ) {
-                self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
             }
             self.last_liveness_refresh = Instant::now();
         }
@@ -1545,7 +1551,7 @@ impl NetworkControl {
                 if config.verbose {
                     eprintln!("flowcone: liveness refresh failed; scheduling resync");
                 }
-                self.retry_deadline = Some(Instant::now() + RETRY_INTERVAL);
+                schedule_retry(&mut self.retry_deadline, RETRY_INTERVAL);
             }
             self.last_liveness_refresh = Instant::now();
         }
