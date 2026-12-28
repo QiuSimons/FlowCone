@@ -423,6 +423,18 @@ fn resolve_frag_v6_udp_rel(
 }
 
 #[inline(always)]
+fn make_frag_key4(epoch: u32, src: u32, dst: u32, id: u16) -> FragKey4 {
+    FragKey4 {
+        epoch,
+        src,
+        dst,
+        id,
+        proto: IPPROTO_UDP,
+        _pad: 0,
+    }
+}
+
+#[inline(always)]
 fn make_frag_key6(epoch: u32, src: &[u8; 16], dst: &[u8; 16], id: u32) -> FragKey6 {
     const _: () = assert!(core::mem::offset_of!(FragKey6, proto) == 36);
     const _: () = assert!(core::mem::offset_of!(FragKey6, _pad) == 37);
@@ -1582,14 +1594,7 @@ pub fn flowcone_frag_v4_ingress(ctx: TcContext) -> i32 {
     let Some(iph_ro) = (unsafe { parse_header_ref_mut::<Ipv4Hdr>(ip_off, data_end) }) else {
         return TC_ACT_UNSPEC;
     };
-    let key = FragKey4 {
-        epoch: cfg.frag_epoch4,
-        src: src_addr,
-        dst: dst_addr,
-        id: iph_ro.id,
-        proto: IPPROTO_UDP,
-        _pad: 0,
-    };
+    let key = make_frag_key4(cfg.frag_epoch4, src_addr, dst_addr, iph_ro.id);
     let now = now_sec();
 
     if offset != 0 {
@@ -1695,14 +1700,7 @@ fn rewrite_frag_v4_egress_first(
     let more = (u16::from_be(iph.frag_off) & 0x2000) != 0;
     let old_sport = udph.src_port;
     let wan_id = if more {
-        let key = FragKey4 {
-            epoch: cfg.frag_epoch4,
-            src: src_ip,
-            dst: dst_ip,
-            id,
-            proto: IPPROTO_UDP,
-            _pad: 0,
-        };
+        let key = make_frag_key4(cfg.frag_epoch4, src_ip, dst_ip, id);
         let value = FragValue4 {
             ip: cfg.wan_ip4,
             wan_id: alloc_wan_ip_id(),
@@ -1788,14 +1786,7 @@ pub fn flowcone_frag_v4_egress(ctx: TcContext) -> i32 {
     let now = now_sec();
 
     if offset != 0 {
-        let key = FragKey4 {
-            epoch: cfg.frag_epoch4,
-            src: src_ip,
-            dst: dst_ip,
-            id,
-            proto: IPPROTO_UDP,
-            _pad: 0,
-        };
+        let key = make_frag_key4(cfg.frag_epoch4, src_ip, dst_ip, id);
         let Some(v) = fragments::tail_out4(&key, now) else {
             return TC_ACT_SHOT;
         };
@@ -1823,14 +1814,7 @@ pub fn flowcone_frag_v4_egress(ctx: TcContext) -> i32 {
     };
     let src_port = udph.src_port;
     if bypass_special_udp4(src_ip, dst_ip, src_port, udph.dst_port) {
-        let key = FragKey4 {
-            epoch: cfg.frag_epoch4,
-            src: src_ip,
-            dst: dst_ip,
-            id,
-            proto: IPPROTO_UDP,
-            _pad: 0,
-        };
+        let key = make_frag_key4(cfg.frag_epoch4, src_ip, dst_ip, id);
         let value = FragValue4 {
             ip: 0,
             wan_id: 0,
@@ -2034,6 +2018,55 @@ fn update_icmpv4_payload_csums(ctx: &TcContext, u: &Icmp4CsumUpdate) -> bool {
             .is_ok()
 }
 
+// Expand at each entry so packet bounds stay local to the verifier.
+macro_rules! quoted_udp4 {
+    ($ctx:ident,$data:ident,$data_end:ident,$ihl:ident,$tot_len:ident,$icmp_rel:ident, $emb_ro:ident => $reject:expr) => {{
+        let $tot_len = $tot_len as usize;
+        if $tot_len < $ihl + 8 + 28
+            || !ensure_linear(&$ctx, &mut $data, &mut $data_end, $icmp_rel + 28)
+        {
+            return TC_ACT_UNSPEC;
+        }
+        let Some(icmp_hdr) =
+            (unsafe { parse_header_ref_mut::<[u8; 8]>($data + $icmp_rel, $data_end) })
+        else {
+            return TC_ACT_UNSPEC;
+        };
+        let ty = icmp_hdr[0];
+        if ty != 3 && ty != 11 && ty != 12 {
+            return TC_ACT_UNSPEC;
+        }
+        let emb_rel = $icmp_rel + 8;
+        let Some($emb_ro) =
+            (unsafe { parse_header_ref_mut::<Ipv4Hdr>($data + emb_rel, $data_end) })
+        else {
+            return TC_ACT_UNSPEC;
+        };
+        let quoted_dst = $emb_ro.dst_addr;
+        let emb_ihl = ($emb_ro.ver_ihl & 0x0f) as usize * 4;
+        if ($emb_ro.ver_ihl >> 4) != 4
+            || $emb_ro.protocol != IPPROTO_UDP
+            || emb_ihl < 20
+            || (u16::from_be($emb_ro.frag_off) & 0x1fff) != 0
+            || ($reject)
+        {
+            return TC_ACT_UNSPEC;
+        }
+        let emb_udp_rel = emb_rel + emb_ihl;
+        if $ihl + 8 + emb_ihl + mem::size_of::<UdpHdr>() > $tot_len
+            || !ensure_linear(
+                &$ctx,
+                &mut $data,
+                &mut $data_end,
+                emb_udp_rel + mem::size_of::<UdpHdr>(),
+            )
+        {
+            return TC_ACT_UNSPEC;
+        }
+        (emb_rel, emb_udp_rel, quoted_dst)
+    }};
+}
+
 /// Inbound ICMP error translation target (RFC 5508).
 #[classifier]
 pub fn flowcone_icmp_target(ctx: TcContext) -> i32 {
@@ -2055,43 +2088,8 @@ pub fn flowcone_icmp_target(ctx: TcContext) -> i32 {
         return TC_ACT_UNSPEC;
     }
     let icmp_rel = ip_rel + ihl;
-    let tot_len = tot_len as usize;
-    if tot_len < ihl + 8 + 28 || !ensure_linear(&ctx, &mut data, &mut data_end, icmp_rel + 28) {
-        return TC_ACT_UNSPEC;
-    }
-    let Some(icmp_hdr) = (unsafe { parse_header_ref_mut::<[u8; 8]>(data + icmp_rel, data_end) })
-    else {
-        return TC_ACT_UNSPEC;
-    };
-    let ty = icmp_hdr[0];
-    if ty != 3 && ty != 11 && ty != 12 {
-        return TC_ACT_UNSPEC;
-    }
-    let emb_rel = icmp_rel + 8;
-    let Some(emb_ro) = (unsafe { parse_header_ref_mut::<Ipv4Hdr>(data + emb_rel, data_end) })
-    else {
-        return TC_ACT_UNSPEC;
-    };
-    let emb_ihl = (emb_ro.ver_ihl & 0x0f) as usize * 4;
-    if (emb_ro.ver_ihl >> 4) != 4
-        || emb_ro.protocol != IPPROTO_UDP
-        || emb_ihl < 20
-        || (u16::from_be(emb_ro.frag_off) & 0x1fff) != 0
-        || emb_ro.src_addr != cfg.wan_ip4
-    {
-        return TC_ACT_UNSPEC;
-    }
-    let emb_udp_rel = emb_rel + emb_ihl;
-    if ihl + 8 + emb_ihl + mem::size_of::<UdpHdr>() > tot_len
-        || !ensure_linear(
-            &ctx,
-            &mut data,
-            &mut data_end,
-            emb_udp_rel + mem::size_of::<UdpHdr>(),
-        )
-    {
-        return TC_ACT_UNSPEC;
-    }
+    let (emb_rel, emb_udp_rel, _) =
+        quoted_udp4!(ctx,data,data_end,ihl,tot_len,icmp_rel, emb => emb.src_addr != cfg.wan_ip4);
     let ip_off = data + ip_rel;
     let emb_off = data + emb_rel;
     let emb_udp = data + emb_udp_rel;
@@ -2188,45 +2186,7 @@ pub fn flowcone_icmp_egress_target(ctx: TcContext) -> i32 {
         return TC_ACT_UNSPEC;
     }
     let icmp_rel = ip_rel + ihl;
-    let tot_len = tot_len as usize;
-    if tot_len < ihl + 8 + 28 || !ensure_linear(&ctx, &mut data, &mut data_end, icmp_rel + 28) {
-        return TC_ACT_UNSPEC;
-    }
-    let Some(icmp_hdr) = (unsafe { parse_header_ref_mut::<[u8; 8]>(data + icmp_rel, data_end) })
-    else {
-        return TC_ACT_UNSPEC;
-    };
-    let ty = icmp_hdr[0];
-    if ty != 3 && ty != 11 && ty != 12 {
-        return TC_ACT_UNSPEC;
-    }
-    let emb_rel = icmp_rel + 8;
-    let Some(emb_ro) = (unsafe { parse_header_ref_mut::<Ipv4Hdr>(data + emb_rel, data_end) })
-    else {
-        return TC_ACT_UNSPEC;
-    };
-    let emb_ihl = (emb_ro.ver_ihl & 0x0f) as usize * 4;
-    let old_emb_dst = emb_ro.dst_addr;
-    if (emb_ro.ver_ihl >> 4) != 4
-        || emb_ro.protocol != IPPROTO_UDP
-        || emb_ihl < 20
-        || (u16::from_be(emb_ro.frag_off) & 0x1fff) != 0
-        || !flowcone_common::is_private_ipv4(old_emb_dst)
-        || flowcone_common::is_private_ipv4(emb_ro.src_addr)
-    {
-        return TC_ACT_UNSPEC;
-    }
-    let emb_udp_rel = emb_rel + emb_ihl;
-    if ihl + 8 + emb_ihl + mem::size_of::<UdpHdr>() > tot_len
-        || !ensure_linear(
-            &ctx,
-            &mut data,
-            &mut data_end,
-            emb_udp_rel + mem::size_of::<UdpHdr>(),
-        )
-    {
-        return TC_ACT_UNSPEC;
-    }
+    let (emb_rel, emb_udp_rel, old_emb_dst) = quoted_udp4!(ctx,data,data_end,ihl,tot_len,icmp_rel, emb => !flowcone_common::is_private_ipv4(emb.dst_addr) || flowcone_common::is_private_ipv4(emb.src_addr));
     let ip_off = data + ip_rel;
     let emb_off = data + emb_rel;
     let emb_udp = data + emb_udp_rel;

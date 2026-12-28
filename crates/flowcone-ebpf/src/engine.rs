@@ -970,6 +970,27 @@ struct PortScan<'a, Ip, Value> {
     even: bool,
 }
 
+macro_rules! claim_available_slot {
+    ($arena_map:ident, $sk_busy_fn:ident, $ctx:ident, $wan_ip:ident, $port:ident, $in_val:ident, $busy:block) => {{
+            let Some(slot_ptr) = $arena_map.get_ptr_mut($port as u32) else {
+                return 0;
+            };
+            let header = unsafe { acquire_arena_header(PortArenaOps::header(slot_ptr)) };
+            if arena_phase(header) != ARENA_FREE || arena_generation(header) == ARENA_GENERATION_MAX
+            {
+                return 0;
+            }
+            let res_state = arena_reserved(header);
+            if flowcone_common::reserved_state_is_reserved(res_state)
+                || $sk_busy_fn($ctx, $wan_ip, u16::to_be($port))
+            {
+        $busy
+        return 0;
+    }
+    claim_arena_slot(slot_ptr, $port, $in_val, $wan_ip)
+    }};
+}
+
 macro_rules! impl_alloc_port {
     (
         $fn_name:ident,
@@ -1005,22 +1026,10 @@ macro_rules! impl_alloc_port {
             }
             let (is_even, slot, mask) = flowcone_common::port_to_bitmap_coords(port);
             let map = if is_even { &$even_map } else { &$odd_map };
-            let Some(slot_ptr) = $arena_map.get_ptr_mut(port as u32) else {
-                return 0;
-            };
-            let header = unsafe { acquire_arena_header(PortArenaOps::header(slot_ptr)) };
-            if arena_phase(header) != ARENA_FREE || arena_generation(header) == ARENA_GENERATION_MAX
-            {
-                return 0;
-            }
-            let res_state = arena_reserved(header);
-            if flowcone_common::reserved_state_is_reserved(res_state)
-                || $sk_busy_fn(ctx, wan_ip, u16::to_be(port))
-            {
-                bitmap_set_bit(map, slot, mask);
-                return 0;
-            }
-            let claimed = claim_arena_slot(slot_ptr, port, in_val, wan_ip);
+            let claimed =
+                claim_available_slot!($arena_map, $sk_busy_fn, ctx, wan_ip, port, in_val, {
+                    bitmap_set_bit(map, slot, mask);
+                });
             if claimed != 0 {
                 bitmap_set_bit(map, slot, mask);
             }
@@ -1034,21 +1043,8 @@ macro_rules! impl_alloc_port {
             port: u16,
             in_val: &$val_ty,
         ) -> u32 {
-            let Some(slot_ptr) = $arena_map.get_ptr_mut(port as u32) else {
-                return 0;
-            };
-            let header = unsafe { acquire_arena_header(PortArenaOps::header(slot_ptr)) };
-            if arena_phase(header) != ARENA_FREE || arena_generation(header) == ARENA_GENERATION_MAX
-            {
-                return 0;
-            }
-            let res_state = arena_reserved(header);
-            if flowcone_common::reserved_state_is_reserved(res_state)
-                || $sk_busy_fn(ctx, wan_ip, u16::to_be(port))
-            {
-                return 0;
-            }
-            let claimed = claim_arena_slot(slot_ptr, port, in_val, wan_ip);
+            let claimed =
+                claim_available_slot!($arena_map, $sk_busy_fn, ctx, wan_ip, port, in_val, {});
             if claimed != 0 {
                 let (is_even, slot, mask) = flowcone_common::port_to_bitmap_coords(port);
                 bitmap_set_bit(if is_even { &$even_map } else { &$odd_map }, slot, mask);
