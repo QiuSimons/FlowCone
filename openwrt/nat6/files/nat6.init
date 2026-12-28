@@ -122,7 +122,6 @@ start() {
 	if flowcone_v6_active; then
 		fc_v6=1
 	fi
-	echo "$fc_v6" > /tmp/nat6-flowcone.mode
 	interface
 	[ -z "$device" ] && logger -p error -t network -s "nat6: DHCPv6 interface device not configured, IPv6 NAT failed." && return 0
 	if ! ip -6 route show default dev "$device" 2>/dev/null | grep -q "^default via "; then
@@ -161,6 +160,8 @@ start() {
 		logger -p error -t network -s "nat6: atomic IPv6 NAT update failed; existing nftables rules retained."
 		return 1
 	fi
+	# The sync hook uses this as a commit marker, not a requested mode.
+	echo "$fc_v6" > /tmp/nat6-flowcone.mode
 	signal_flowcone_resync
 	logger -p notice -t network -s "nat6: IPv6 NAT is ready"
 }

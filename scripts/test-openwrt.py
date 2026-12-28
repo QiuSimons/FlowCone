@@ -112,6 +112,18 @@ with tempfile.TemporaryDirectory(prefix="flowcone-openwrt-") as temporary:
     sync_setup = '. "$BASE/sync.sh"'
     mode = shlex.quote(str(base / "tmp/nat6-flowcone.mode"))
     dev = shlex.quote(str(base / "var/run/flowcone.dev"))
+    # A failed transition must leave the last committed mode visible so the
+    # separate ucitrack hook still notices that synchronization is needed.
+    transition = f"NAT6=1; FC6=1; echo wan > {dev}; echo 0 > {mode}; "
+    for failure in [
+        "NFT_RC=1; if start; then exit 9; fi",
+        "TEST_DEVICE=; start",
+        "TEST_DEVICE=" + shlex.quote('bad"name') + "; if start; then exit 9; fi",
+    ]:
+        run(transition + failure + f'; test "$(cat {mode})" = 0; sync_nat6',
+            ["service:reload"], ["ubus:"], sync_setup + NL + nat_setup)
+    run(transition + f'start; test "$(cat {mode})" = 1; sync_nat6',
+        ["ubus:call service signal"], ["service:reload"], sync_setup + NL + nat_setup)
     run("NAT6=0; sync_nat6; test ! -e " + mode, setup=sync_setup)
     run("NAT6=1; FC6=1; echo wan > " + dev + "; echo 1 > " + mode + "; sync_nat6", absent=["service:"], setup=sync_setup)
     run("NAT6=1; FC6=0; echo 1 > " + mode + "; sync_nat6", ["service:reload"], setup=sync_setup)
