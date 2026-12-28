@@ -42,7 +42,7 @@ const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIGHUP: i32 = 1;
 
-/// Interval for periodic TCX tail verification.
+/// Interval for checking dispatcher order on TCX or clsact.
 const REATTACH_INTERVAL: Duration = Duration::from_secs(30);
 
 const RESERVE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
@@ -512,6 +512,27 @@ struct AppliedState {
 }
 
 impl AppliedState {
+    fn finish_attachment(
+        &mut self,
+        result: Result<(), AttachmentError>,
+        deadline: &mut Option<Instant>,
+        config: &config::Config,
+        firewall_mgr: &mut FirewallManager,
+        session_mgr: &mut SessionManager,
+    ) -> bool {
+        self.record_attachment_result(
+            result,
+            deadline,
+            || {
+                if config.manage_nft {
+                    let _ = firewall_mgr.suspend_liveness(true, true);
+                    firewall_mgr.remove_rules(config.verbose);
+                }
+            },
+            || session_mgr.disable_fail_open(),
+        )
+    }
+
     fn liveness_active(&self) -> bool {
         self.attachments.available() && self.liveness && (self.v4_enabled || self.effective_v6 != 0)
     }
@@ -964,16 +985,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         let needs_probe = has_net_event || resync || retry_due || fallback_probe_due;
 
-        let mut rotated_on_probe = false;
+        let mut periodic_check = reattach_due;
         if needs_probe {
             has_net_event = false;
             if let Some(timer) = &mut fallback_probe_timer {
                 timer.record_probe(Instant::now());
             }
             let mut config_dirty = resync || retry_due;
-            let mut reattach = retry_due && applied.attachments.needs_retry();
-            let mut force_new_attach = false;
-            let mut notable = false;
             let mut resolved_ip4 = applied.ip4;
             let mut resolved_ip6 = applied.ip6;
 
@@ -1004,21 +1022,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let cur_ifindex = netlink::get_ifindex(&config.iface).unwrap_or(0);
             let present = cur_ifindex != 0;
-            if present && (!applied.present || cur_ifindex != applied.ifindex) {
+            let recreated = present && (!applied.present || cur_ifindex != applied.ifindex);
+            let check_now = present && (recreated || reattach_due || link_event || resync);
+            if recreated {
                 println!(
                     "flowcone: interface {} re-created (ifindex {} -> {}), re-attaching",
                     config.iface, applied.ifindex, cur_ifindex
                 );
-                reattach = true;
-                force_new_attach = true;
-                notable = true;
                 config_dirty = true;
-                last_attach_check = Instant::now();
             } else if !present {
                 applied.ifindex = 0;
-            } else if reattach_due || (present && (link_event || resync)) {
+            }
+            if check_now {
                 last_attach_check = Instant::now();
-                reattach = true;
             }
             applied.present = present;
 
@@ -1115,45 +1131,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            if force_new_attach {
-                rotated_on_probe = true;
-                let result = data_plane.attach(true, false);
-                if result.is_ok() {
-                    applied.ifindex = cur_ifindex;
-                    if notable {
+            if check_now || (retry_due && applied.attachments.needs_retry()) {
+                periodic_check = false;
+                let result = if recreated {
+                    let result = data_plane.attach(true, false);
+                    if result.is_ok() {
+                        applied.ifindex = cur_ifindex;
                         println!(
-                            "flowcone: TCX programs re-attached to {} (ifindex {})",
+                            "flowcone: dispatchers re-attached to {} (ifindex {})",
                             config.iface, cur_ifindex
                         );
                     }
-                }
-                config_dirty |= applied.record_attachment_result(
-                    result.map_err(|e| AttachmentError::new(e, false)),
+                    result.map_err(|e| AttachmentError::new(e, false))
+                } else {
+                    data_plane.ensure_last(config.verbose)
+                };
+                config_dirty |= applied.finish_attachment(
+                    result,
                     &mut retry_deadline,
-                    || {
-                        if config.manage_nft {
-                            let _ = firewall_mgr.suspend_liveness(true, true);
-                            firewall_mgr.remove_rules(config.verbose);
-                        }
-                    },
-                    || session_mgr.disable_fail_open(),
+                    &config,
+                    &mut firewall_mgr,
+                    &mut session_mgr,
                 );
-            }
-
-            if reattach && !rotated_on_probe {
-                rotated_on_probe = true;
-                let recovered = applied.record_attachment_result(
-                    data_plane.ensure_last(config.verbose),
-                    &mut retry_deadline,
-                    || {
-                        if config.manage_nft {
-                            let _ = firewall_mgr.suspend_liveness(true, true);
-                            firewall_mgr.remove_rules(config.verbose);
-                        }
-                    },
-                    || session_mgr.disable_fail_open(),
-                );
-                config_dirty |= recovered;
             }
 
             // Enable translation only when both dispatchers are attached.
@@ -1372,21 +1371,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        if reattach_due && !rotated_on_probe {
+        if periodic_check {
             last_attach_check = Instant::now();
-            let recovered = applied.record_attachment_result(
-                data_plane.ensure_last(config.verbose),
+            let result = data_plane.ensure_last(config.verbose);
+            // The publication phase has passed, so wake the next iteration.
+            if applied.finish_attachment(
+                result,
                 &mut retry_deadline,
-                || {
-                    if config.manage_nft {
-                        let _ = firewall_mgr.suspend_liveness(true, true);
-                        firewall_mgr.remove_rules(config.verbose);
-                    }
-                },
-                || session_mgr.disable_fail_open(),
-            );
-            // Republish configuration after dispatcher recovery.
-            if recovered {
+                &config,
+                &mut firewall_mgr,
+                &mut session_mgr,
+            ) {
                 retry_deadline = Some(Instant::now());
             }
         }
@@ -1445,7 +1440,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     session_mgr.disable_fail_open();
     data_plane.detach();
     if config.verbose {
-        println!("flowcone: detached TCX classifiers");
+        println!("flowcone: detached dispatchers");
     }
     println!("flowcone: stopped");
     Ok(())
